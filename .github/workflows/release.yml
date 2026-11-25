@@ -45,6 +45,10 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    # gh release create needs this: the default token gets no write
+    # permission unless the job declares it
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
