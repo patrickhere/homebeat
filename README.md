@@ -32,20 +32,26 @@ very early days. what exists today:
 - ci that builds and tests every target: musl for any-distro linux, both mac
   arches, windows
 
-planned next: signed self-updates and the release pipeline, the one-line
-installer, the server's deploy story.
+planned next: the server's deploy story (docker-compose, docs), the
+stranger-ready readme polish, then the public flip.
 
 ## try it
 
-    cargo build
-    ./target/debug/homebeat-server &                 # the backend
-    curl -u :pw -X POST localhost:8787/tokens         # mint an enroll token
-    ./target/debug/homebeat enroll http://localhost:8787 <token>
-    ./target/debug/homebeat check                     # a real check-in
-    open localhost:8787                               # every computer, one page
+on the server (any box that can hold a port):
 
-`./target/debug/homebeat status` prints the version and where the agent
-keeps its state on this platform.
+    cargo build
+    HOMEBEAT_ADMIN_PASSWORD=pw ./target/debug/homebeat-server &
+    curl -u :pw -X POST localhost:8787/tokens         # mint an enroll token
+
+on a family machine, one line and one command:
+
+    curl -fsSL <this repo>/install.sh | sudo sh      # binary + os service
+    sudo homebeat enroll http://your-server <token>
+    sudo homebeat check                              # or just wait for the daemon
+
+`./target/debug/homebeat status` prints the version, where the agent keeps
+its state, and whether its service is installed. updates arrive signed: the
+agent checks the release manifest daily and swaps itself in place.
 
 ## the design
 
