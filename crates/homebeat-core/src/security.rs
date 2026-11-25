@@ -84,7 +84,19 @@ fn linux() -> Value {
             _ => None,
         }
     };
-    let firewall_on = ufw.or(firewalld);
+    // nixos and friends run plain nftables with no helper cli: the
+    // service's own state is the best cheap answer
+    let nft = {
+        let out = Command::new("systemctl").args(["is-active", "nftables"]).output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        match out.as_deref() {
+            Some("active") => Some(true),
+            Some("inactive") | Some("failed") => Some(false),
+            _ => None,
+        }
+    };
+    let firewall_on = ufw.or(firewalld).or(nft);
     json!({
         "av_name": Value::Null,
         "av_enabled": Value::Null,
