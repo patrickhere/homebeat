@@ -74,7 +74,12 @@ fn enroll(args: &[String]) -> ExitCode {
             if let Err(e) = config.save(&dir).and_then(|_| identity.save(&dir)) {
                 return fail(format!("enrolled, but could not save state: {e}"));
             }
-            println!("enrolled as {}. checking in to {url}", identity.device_id);
+            println!("enrolled as {}", identity.device_id);
+            println!("checking in to {url}");
+            if !service_installed() {
+                println!();
+                println!("next: {}", install_step());
+            }
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),
@@ -99,7 +104,7 @@ fn check() -> ExitCode {
                                          homebeat_core::collect::checkin_body()) {
         Ok(out) => {
             let interval = out["checkin_interval"].as_u64().unwrap_or(0);
-            println!("checked in. next in {interval}s");
+            println!("checked in. next check-in in {}", pretty_duration(interval));
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),
@@ -290,8 +295,9 @@ fn install() -> ExitCode {
                 return fail(format!("launchctl would not run: {e}"));
             }
         }
-        println!("installed. the agent runs at boot as {} and logs to {}",
-                 homebeat_core::service::LABEL, log.display());
+        println!("installed");
+        println!("the agent runs at boot as {}", homebeat_core::service::LABEL);
+        println!("logs: {}", log.display());
     }
     #[cfg(target_os = "linux")]
     {
@@ -327,7 +333,8 @@ fn install() -> ExitCode {
                 return fail(format!("systemctl would not run: {e}"));
             }
         }
-        println!("installed. the agent runs at boot as the homebeat service");
+        println!("installed");
+        println!("the agent runs at boot as the homebeat service");
     }
     #[cfg(target_os = "windows")]
     {
@@ -344,7 +351,8 @@ fn install() -> ExitCode {
         }
         let _ = std::process::Command::new("schtasks").args(["/Run", "/TN",
             homebeat_core::service::TASK_NAME]).output();
-        println!("installed. the agent starts at boot as the homebeat task");
+        println!("installed");
+        println!("the agent starts at boot as the homebeat task");
     }
     ExitCode::SUCCESS
 }
@@ -353,17 +361,7 @@ fn install() -> ExitCode {
 /// and collected history stay in the state dir; removing those is a
 /// person's choice, not a command's.
 fn uninstall() -> ExitCode {
-    #[cfg(target_os = "macos")]
-    let installed = std::path::Path::new(homebeat_core::service::PLIST_PATH).exists();
-    #[cfg(target_os = "linux")]
-    let installed = std::path::Path::new(homebeat_core::service::UNIT_PATH).exists();
-    #[cfg(target_os = "windows")]
-    let installed = std::process::Command::new("schtasks")
-        .args(["/Query", "/TN", homebeat_core::service::TASK_NAME]).output()
-        .map(|o| o.status.success()).unwrap_or(false);
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let installed = false;
-    if !installed {
+    if !service_installed() {
         println!("nothing installed here");
         return ExitCode::SUCCESS;
     }
@@ -407,19 +405,81 @@ fn uninstall() -> ExitCode {
 fn status() -> ExitCode {
     println!("homebeat {}", homebeat_core::VERSION);
     match homebeat_core::state_dir() {
-        Ok(dir) => println!("state dir: {}", dir.display()),
+        Ok(dir) => {
+            println!("state dir: {}", dir.display());
+            // identity is a 0600 root file: unreadable is not the same as
+            // missing, and "not enrolled" would be a lie
+            match homebeat_core::identity::Identity::load(&dir) {
+                Ok(id) => {
+                    print!("enrolled as {}", id.device_id);
+                    if let Ok(c) = homebeat_core::identity::Config::load(&dir) {
+                        println!(", checking in to {}", c.server_url);
+                    } else {
+                        println!();
+                    }
+                }
+                Err(e) if e != "not enrolled yet" => println!("enrolled: unknown ({e})"),
+                Err(_) => println!("not enrolled"),
+            }
+        }
         Err(e) => println!("state dir: unknown ({e})"),
     }
+    println!("service: {}", if service_installed() { "installed" } else { "not installed" });
+    ExitCode::SUCCESS
+}
+
+/// is a homebeat service already on this machine? uninstall and status
+/// both ask; enroll asks to decide whether to print its next-step hint
+fn service_installed() -> bool {
     #[cfg(target_os = "macos")]
-    let installed = std::path::Path::new(homebeat_core::service::PLIST_PATH).exists();
+    return std::path::Path::new(homebeat_core::service::PLIST_PATH).exists();
     #[cfg(target_os = "linux")]
-    let installed = std::path::Path::new(homebeat_core::service::UNIT_PATH).exists();
-    #[cfg(target_os = "windows")]
-    let installed = std::process::Command::new("schtasks")
+    return std::path::Path::new(homebeat_core::service::UNIT_PATH).exists();
+    #[cfg(windows)]
+    return std::process::Command::new("schtasks")
         .args(["/Query", "/TN", homebeat_core::service::TASK_NAME]).output()
         .map(|o| o.status.success()).unwrap_or(false);
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let installed = false;
-    println!("service: {}", if installed { "installed" } else { "not installed" });
-    ExitCode::SUCCESS
+    false
+}
+
+/// what finish-the-setup looks like here, printed by enroll when the
+/// service is not in place yet
+#[cfg(not(windows))]
+fn install_step() -> &'static str {
+    "sudo homebeat install"
+}
+
+#[cfg(windows)]
+fn install_step() -> &'static str {
+    "homebeat install from an elevated shell"
+}
+
+/// 900 -> "15 min", 5400 -> "1 h 30 min", 45 -> "45 s": what a person
+/// reads, not what a timer wants
+fn pretty_duration(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs} s");
+    }
+    let (h, m) = (secs / 3600, (secs % 3600) / 60);
+    match (h, m) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_read_like_a_person() {
+        assert_eq!(pretty_duration(0), "0 s");
+        assert_eq!(pretty_duration(59), "59 s");
+        assert_eq!(pretty_duration(60), "1 min");
+        assert_eq!(pretty_duration(900), "15 min");
+        assert_eq!(pretty_duration(3600), "1 h");
+        assert_eq!(pretty_duration(5400), "1 h 30 min");
+    }
 }
