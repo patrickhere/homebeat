@@ -1,0 +1,7 @@
+[package]
+name = "homebeat"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+homebeat-core = { path = "../homebeat-core" }
