@@ -101,6 +101,36 @@ fn os() -> Value {
     })
 }
 
+/// windows ships none of the posix tools the other collectors lean on, and no
+/// windows box is in the fleet yet. it still reports an honest os block so the
+/// server can name it; uptime and disks stay null until that collector lands.
+#[cfg(target_os = "windows")]
+fn os() -> Value {
+    // `ver` prints "Microsoft Windows [Version 10.0.26100.2605]"
+    let version = Command::new("cmd").args(["/C", "ver"]).output().ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .and_then(|s| s.split_once("Version ").map(|(_, v)| v.trim_end_matches(']').to_string()));
+    json!({
+        "platform": "windows",
+        "name": "Windows",
+        "version": version,
+        "build": null,
+        "arch": std::env::consts::ARCH,
+        "last_boot": null,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn uptime_seconds() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn disks() -> Value {
+    Value::Null
+}
+
 fn os_name(os: &Value) -> Value {
     let joined = [os.get("name"), os.get("version")]
         .into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
@@ -239,7 +269,10 @@ mod tests {
     fn checkin_body_is_schema_shaped() {
         let body = checkin_body();
         assert_eq!(body["schema"], 1);
-        assert_eq!(body["os"]["platform"], if cfg!(target_os = "macos") { "mac" } else { "linux" });
+        assert_eq!(body["os"]["platform"],
+            if cfg!(target_os = "macos") { "mac" }
+            else if cfg!(target_os = "linux") { "linux" }
+            else { "windows" });
         // collected_at parses back as a date-looking string
         assert!(body["collected_at"].as_str().unwrap().ends_with('Z'));
         // the not-yet-collected fields are explicit nulls, never missing
