@@ -21,9 +21,11 @@ very early days. what exists today:
   checkup scripts proved out). identity and config as root-only 0600
   files in the state dir
 - the server: token-gated enroll, device-auth check-ins, traffic-light
-  flags computed server-side, an admin page for devices and enroll tokens,
-  sqlite storage. run it with `HOMEBEAT_LISTEN`, `HOMEBEAT_DB`,
-  `HOMEBEAT_ADMIN_PASSWORD`, optional `HOMEBEAT_NTFY` for state-change pings
+  flags computed server-side, an admin page for devices and enroll tokens
+  where each computer can be sorted into a named group (family, friends,
+  servers) and ungrouped machines list first, sqlite storage. run it with
+  `HOMEBEAT_LISTEN`, `HOMEBEAT_DB`, `HOMEBEAT_ADMIN_PASSWORD`, optional
+  `HOMEBEAT_NTFY` for state-change pings
 - `schema/agent-v1.json`: the check-in contract both the agent and any
   server implementation speak
 - a per-platform state dir (mac: `/Library/Application Support/homebeat`,

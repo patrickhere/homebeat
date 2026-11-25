@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS devices (
   agent_version TEXT NOT NULL DEFAULT '',
   flags TEXT NOT NULL DEFAULT '[]',
   last_light TEXT NOT NULL DEFAULT 'green',
+  group_name TEXT NOT NULL DEFAULT '',
   checkin_interval INTEGER NOT NULL DEFAULT 900,
   first_seen REAL NOT NULL,
   last_seen REAL NOT NULL,
@@ -84,6 +85,8 @@ impl Store {
     pub fn open(path: &str) -> Result<Self, String> {
         let db = Connection::open(path).map_err(|e| e.to_string())?;
         db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        // a db from before groups: add the column, ignore "already there"
+        let _ = db.execute("ALTER TABLE devices ADD COLUMN group_name TEXT NOT NULL DEFAULT ''", []);
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
             .map_err(|e| e.to_string())?;
         Ok(Store { db: Mutex::new(db) })
@@ -245,16 +248,26 @@ impl Store {
         let _ = db.execute("DELETE FROM checkin_daily WHERE day * 86400 < ?1", [now - 90.0 * 86400.0]);
     }
 
+    /// a group label the admin sets on the dashboard ("family", "friends");
+    /// empty means ungrouped, which lists first
+    pub fn set_device_group(&self, device_id: &str, group: &str) -> bool {
+        let group: String = group.trim().chars().take(40).collect();
+        let db = self.db.lock().unwrap();
+        db.execute("UPDATE devices SET group_name = ?1 WHERE id = ?2",
+                   rusqlite::params![group, device_id])
+            .map(|n| n > 0).unwrap_or(false)
+    }
+
     pub fn list_devices(&self) -> Vec<Device> {
         let db = self.db.lock().unwrap();
         let Ok(mut rows) = db.prepare(
-            "SELECT id, hostname, platform, os_name, agent_version, flags, last_light, last_checkin \
-             FROM devices ORDER BY last_seen DESC") else { return vec![] };
+            "SELECT id, hostname, platform, os_name, agent_version, flags, last_light, last_checkin, group_name \
+             FROM devices ORDER BY (group_name = '') DESC, group_name, last_seen DESC") else { return vec![] };
         let Ok(iter) = rows.query_map([], |r| {
             Ok(Device {
                 id: r.get(0)?, hostname: r.get(1)?, platform: r.get(2)?, os_name: r.get(3)?,
                 agent_version: r.get(4)?, flags: r.get(5)?, light: r.get(6)?,
-                last_checkin: r.get(7)?,
+                last_checkin: r.get(7)?, group_name: r.get(8)?,
             })
         }) else { return vec![] };
         iter.flatten().collect()
@@ -271,6 +284,7 @@ pub struct Device {
     pub flags: String,
     pub light: String,
     pub last_checkin: Option<f64>,
+    pub group_name: String,
 }
 
 #[cfg(test)]
@@ -308,6 +322,62 @@ mod tests {
         assert!(s.register_agent_device(200.0, "h6", "mac", "macOS", "0.1").is_err());
         // and existing devices still authenticate
         assert_eq!(s.auth_device(&id, &secret), Some(DEFAULT_INTERVAL));
+    }
+
+    #[test]
+    fn devices_have_admin_groups() {
+        let s = store();
+        let (id0, _) = s.register_agent_device(100.0, "h0", "mac", "macOS", "0.1").unwrap();
+        let (id1, _) = s.register_agent_device(101.0, "h1", "mac", "macOS", "0.1").unwrap();
+        let (id2, _) = s.register_agent_device(102.0, "h2", "mac", "macOS", "0.1").unwrap();
+        assert!(s.set_device_group(&id0, "servers"));
+        assert!(s.set_device_group(&id1, "family"));
+        // ungrouped lists first, then groups in name order
+        let order: Vec<(String, String)> = s.list_devices().into_iter()
+            .map(|d| (d.group_name.clone(), d.hostname.clone())).collect();
+        assert_eq!(order, vec![
+            ("".into(), "h2".into()), ("family".into(), "h1".into()), ("servers".into(), "h0".into())]);
+        // labels are capped at 40 chars
+        assert!(s.set_device_group(&id2, &"x".repeat(60)));
+        let h2 = s.list_devices().into_iter().find(|d| d.hostname == "h2").unwrap();
+        assert_eq!(h2.group_name.len(), 40);
+        // clearing is an empty label: back to the ungrouped slot
+        assert!(s.set_device_group(&id2, ""));
+        assert_eq!((s.list_devices()[0].hostname.as_str(), s.list_devices()[0].group_name.as_str()), ("h2", ""));
+        // an unknown id changes nothing
+        assert!(!s.set_device_group("nope", "family"));
+    }
+
+    #[test]
+    fn an_old_db_gains_the_group_column() {
+        // a db created before groups: the column is added on open
+        let dir = std::env::temp_dir().join("homebeat-old-db-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE devices (id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, \
+                 hostname TEXT NOT NULL DEFAULT '', platform TEXT NOT NULL DEFAULT '', \
+                 os_name TEXT NOT NULL DEFAULT '', agent_version TEXT NOT NULL DEFAULT '', \
+                 flags TEXT NOT NULL DEFAULT '[]', last_light TEXT NOT NULL DEFAULT 'green', \
+                 checkin_interval INTEGER NOT NULL DEFAULT 900, first_seen REAL NOT NULL, \
+                 last_seen REAL NOT NULL, last_checkin REAL)").unwrap();
+            db.execute("INSERT INTO devices(id, secret_hash, first_seen, last_seen) \
+                       VALUES('abc', 'x', 0.0, 0.0)", []).unwrap();
+        }
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        let d = s.list_devices();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].id, "abc");
+        assert_eq!(d[0].group_name, "");
+        assert!(s.set_device_group("abc", "family"));
+        assert_eq!(s.list_devices()[0].group_name, "family");
+        // re-open keeps the label and does not choke on the column again
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(s.list_devices()[0].group_name, "family");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

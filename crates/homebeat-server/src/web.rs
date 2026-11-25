@@ -1,4 +1,5 @@
 use crate::{api, store, App};
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
@@ -6,42 +7,104 @@ use base64::Engine;
 use serde_json::json;
 
 /// GET / - the one page a family admin needs: every computer and its
-/// light. it names the family's machines, so it sits behind the admin
-/// password like everything else; the api stays token-gated and open.
+/// light, sorted into admin-chosen groups. it names the family's
+/// machines, so it sits behind the admin password like everything else;
+/// the api stays token-gated and open.
 pub async fn index(State(app): State<App>, headers: HeaderMap) -> Response {
     if let Some(r) = require_admin(&app, &headers) {
         return r;
     }
     let now = api::now_epoch();
-    let mut rows = String::new();
+    let mut body = String::new();
+    let mut table_open = false;
+    let mut current: Option<String> = None;
     for d in app.store.list_devices() {
-        let live = match d.last_checkin {
-            None => "new".to_string(),
-            Some(t) if now - t > 7.0 * 86400.0 => "offline".into(),
-            Some(t) if now - t > 24.0 * 3600.0 => "quiet".into(),
-            Some(_) => "online".into(),
-        };
-        let ago = match d.last_checkin {
-            Some(t) => age(now - t),
-            None => "never".into(),
-        };
-        let mut flag_text = String::new();
-        if let Ok(list) = serde_json::from_str::<serde_json::Value>(&d.flags) {
-            for f in list.as_array().into_iter().flatten() {
-                flag_text.push_str(&format!(r#"<li class="{}">{}</li>"#,
-                    esc(&f.get("level").and_then(|x| x.as_str()).unwrap_or("")),
-                    esc(f.get("text").and_then(|x| x.as_str()).unwrap_or(""))));
+        // the store lists ungrouped first, then groups in name order, so a
+        // change in group_name is a section break. ungrouped has no heading:
+        // a fresh machine is obvious at the top and asks to be sorted
+        if current.as_deref() != Some(d.group_name.as_str()) {
+            if table_open {
+                body.push_str("</tbody></table>");
+            }
+            if !d.group_name.is_empty() {
+                body.push_str(&format!("<h2>{}</h2>", esc(&d.group_name)));
+            }
+            body.push_str(TABLE_OPEN);
+            table_open = true;
+            current = Some(d.group_name.clone());
+        }
+        body.push_str(&row_html(&d, now));
+    }
+    if table_open {
+        body.push_str("</tbody></table>");
+    }
+    page("computers", &format!(
+        "{body}<p><a href=\"/tokens\">enroll tokens</a></p>")).into_response()
+}
+
+const TABLE_OPEN: &str = "<table><thead><tr><th>computer</th><th>platform</th><th>os</th>\
+    <th>agent</th><th>last check-in</th><th>flags</th><th>group</th></tr></thead><tbody>";
+
+fn row_html(d: &store::Device, now: f64) -> String {
+    let live = match d.last_checkin {
+        None => "new".to_string(),
+        Some(t) if now - t > 7.0 * 86400.0 => "offline".into(),
+        Some(t) if now - t > 24.0 * 3600.0 => "quiet".into(),
+        Some(_) => "online".into(),
+    };
+    let ago = match d.last_checkin {
+        Some(t) => age(now - t),
+        None => "never".into(),
+    };
+    let mut flag_text = String::new();
+    if let Ok(list) = serde_json::from_str::<serde_json::Value>(&d.flags) {
+        for f in list.as_array().into_iter().flatten() {
+            flag_text.push_str(&format!(r#"<li class="{}">{}</li>"#,
+                esc(&f.get("level").and_then(|x| x.as_str()).unwrap_or("")),
+                esc(f.get("text").and_then(|x| x.as_str()).unwrap_or(""))));
+        }
+    }
+    format!(
+        r#"<tr><td><span class="dot {}"></span> {}</td><td>{}</td><td>{}</td><td>{}</td><td>{} · {}</td><td><ul class="flags">{}</ul></td><td><form method="post" action="/devices/{}/group"><input name="group" value="{}" maxlength="40" placeholder="group"><button>set</button></form></td></tr>"#,
+        esc(&d.light), esc(&if d.hostname.is_empty() { &d.id } else { &d.hostname }),
+        esc(&d.platform), esc(&d.os_name), esc(&d.agent_version), live, ago, flag_text,
+        esc(&d.id), esc(&d.group_name))
+}
+
+/// POST /devices/{id}/group - set or clear a device's group label. an
+/// empty value clears it; the store trims and caps the length. an
+/// unknown id just bounces back to the page, same as a no-op
+pub async fn set_device_group(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let raw = String::from_utf8_lossy(&body).to_string();
+    app.store.set_device_group(&id, &form_value(&raw, "group"));
+    Redirect::to("/").into_response()
+}
+
+/// one field out of a form-encoded body ("group=family"). %xx and +
+/// decode to bytes first so utf-8 labels survive the round trip
+fn form_value(body: &str, key: &str) -> String {
+    let prefix = format!("{key}=");
+    for part in body.split('&') {
+        let Some(v) = part.strip_prefix(&prefix) else { continue };
+        let b = v.as_bytes();
+        let mut bytes = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'%' if i + 2 < b.len() => match u8::from_str_radix(&v[i + 1..i + 3], 16) {
+                    Ok(x) => { bytes.push(x); i += 3; }
+                    Err(_) => { bytes.push(b'%'); i += 1; }
+                },
+                b'+' => { bytes.push(b' '); i += 1; }
+                c => { bytes.push(c); i += 1; }
             }
         }
-        rows.push_str(&format!(
-            r#"<tr><td><span class="dot {}"></span> {}</td><td>{}</td><td>{}</td><td>{}</td><td>{} · {}</td><td><ul class="flags">{}</ul></td></tr>"#,
-            esc(&d.light), esc(&if d.hostname.is_empty() { &d.id } else { &d.hostname }),
-            esc(&d.platform), esc(&d.os_name), esc(&d.agent_version), live, ago, flag_text));
+        return String::from_utf8_lossy(&bytes).to_string();
     }
-    page("computers", &format!(r#"
-        <table><thead><tr><th>computer</th><th>platform</th><th>os</th><th>agent</th><th>last check-in</th><th>flags</th></tr></thead>
-        <tbody>{rows}</tbody></table>
-        <p><a href="/tokens">enroll tokens</a></p>"#)).into_response()
+    String::new()
 }
 
 /// GET /tokens - mint and revoke the one-time enroll tokens
@@ -157,4 +220,101 @@ form {{ display: inline; }} button {{ cursor: pointer; }}
 code {{ font-size: .9em; word-break: break-all; }}
 a {{ color: #0a6b2d; }}
 </style></head><body><h1>homebeat</h1>{body}</body></html>"#))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ratelimit::RateLimits;
+    use crate::store::Store;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use tower::ServiceExt;
+
+    fn web() -> (std::sync::Arc<Store>, Router) {
+        let store = std::sync::Arc::new(Store::open(":memory:").unwrap());
+        let app = App {
+            store: store.clone(),
+            rl: std::sync::Arc::new(RateLimits::default()),
+            admin_password: "test".into(),
+            ntfy_url: None,
+            trust_proxy: false,
+        };
+        let router = Router::new()
+            .route("/", get(index))
+            .route("/devices/{id}/group", post(set_device_group))
+            .with_state(app);
+        (store, router)
+    }
+
+    /// "test" as both basic-auth user and password
+    const AUTH: &str = "Basic dGVzdDp0ZXN0";
+
+    fn req(method: &str, uri: &str, authed: bool, body: &str) -> Request<Body> {
+        let mut r = Request::builder().method(method).uri(uri);
+        if authed {
+            r = r.header("authorization", AUTH);
+        }
+        r.body(Body::from(body.to_string())).unwrap()
+    }
+
+    async fn text(r: Response) -> String {
+        String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).to_string()
+    }
+
+    #[tokio::test]
+    async fn the_group_form_sits_behind_the_admin_password() {
+        let (store, router) = web();
+        store.register_agent_device(0.0, "mom-laptop", "mac", "macOS 15", "0.1").unwrap();
+        let no_auth = router.clone().oneshot(req("GET", "/", false, "")).await.unwrap();
+        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+        let ok = router.clone().oneshot(req("GET", "/", true, "")).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let page = text(ok).await;
+        // a machine with no group: listed at the top, no section heading
+        assert!(page.contains("mom-laptop"));
+        assert!(!page.contains("<h2>"));
+        // and no way to label it without the password
+        let id = store.list_devices()[0].id.clone();
+        let anon = router.clone().oneshot(req("POST", &format!("/devices/{id}/group"),
+            false, "group=family")).await.unwrap();
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(store.list_devices()[0].group_name, "");
+    }
+
+    #[tokio::test]
+    async fn a_device_can_be_grouped_regrouped_and_cleared() {
+        let (store, router) = web();
+        let (id, _) = store.register_agent_device(0.0, "mom-laptop", "mac", "macOS 15", "0.1").unwrap();
+        // set
+        let set = router.clone().oneshot(req("POST", &format!("/devices/{id}/group"),
+            true, "group=family")).await.unwrap();
+        assert_eq!(set.status(), StatusCode::SEE_OTHER);
+        let page = text(router.clone().oneshot(req("GET", "/", true, "")).await.unwrap()).await;
+        assert!(page.contains("<h2>family</h2>"));
+        // the label rides back in the row's input, ready to be changed
+        assert!(page.contains("value=\"family\""));
+        // spaces and accents survive the form round trip
+        router.clone().oneshot(req("POST", &format!("/devices/{id}/group"),
+            true, "group=la+café")).await.unwrap();
+        let page = text(router.clone().oneshot(req("GET", "/", true, "")).await.unwrap()).await;
+        assert!(page.contains("<h2>la café</h2>"));
+        // an empty value clears it: back to no heading
+        router.clone().oneshot(req("POST", &format!("/devices/{id}/group"),
+            true, "group=")).await.unwrap();
+        let page = text(router.clone().oneshot(req("GET", "/", true, "")).await.unwrap()).await;
+        assert!(!page.contains("<h2>"));
+        assert_eq!(store.list_devices()[0].group_name, "");
+    }
+
+    #[test]
+    fn form_fields_decode() {
+        assert_eq!(form_value("group=family", "group"), "family");
+        assert_eq!(form_value("group=la+famille", "group"), "la famille");
+        assert_eq!(form_value("group=caf%C3%A9", "group"), "café");
+        assert_eq!(form_value("other=x", "group"), "");
+        assert_eq!(form_value("group=100%25", "group"), "100%");
+    }
 }
