@@ -2,13 +2,45 @@ use serde_json::{json, Value};
 use std::process::Command;
 
 /// whether backups are set up and when the last one ran. macs read time
-/// machine; linux has no universal answer, so it reports null rather than
-/// pretending "none" is the same as "unknown".
+/// machine; windows spots onedrive redirection or file history with plain
+/// env + file checks; linux has no universal answer, so it reports null
+/// rather than pretending "none" is the same as "unknown".
 pub fn collect() -> Value {
     #[cfg(target_os = "macos")]
     return mac();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    return windows();
+    #[cfg(target_os = "linux")]
+    return Value::Null;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     Value::Null
+}
+
+/// testable: onedrive shows up in the documents path, file history in its
+/// config file. the one-shot script proved both tells out.
+#[cfg(target_os = "windows")]
+fn windows_from(folders_contain_onedrive: bool, file_history_exists: bool) -> Value {
+    if folders_contain_onedrive {
+        json!({ "kind": "onedrive", "last": Value::Null })
+    } else if file_history_exists {
+        json!({ "kind": "file history", "last": Value::Null })
+    } else {
+        json!({ "kind": "none", "last": Value::Null })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows() -> Value {
+    // onedrive, when it takes over, redirects the documents folder into
+    // itself - the env var points there
+    let onedrive = std::env::var("OneDrive").unwrap_or_default();
+    let docs = std::env::var("USERPROFILE").map(|p| format!("{p}\\Documents")).unwrap_or_default();
+    let folders_contain_onedrive = !onedrive.is_empty() && docs.contains("OneDrive");
+    let config = std::env::var("LOCALAPPDATA")
+        .map(|a| format!("{a}\\Microsoft\\Windows\\FileHistory\\Configuration\\Config1.xml"))
+        .unwrap_or_default();
+    let file_history_exists = !config.is_empty() && std::path::Path::new(&config).exists();
+    windows_from(folders_contain_onedrive, file_history_exists)
 }
 
 #[cfg(target_os = "macos")]
@@ -47,6 +79,18 @@ fn is_stamp(s: &str) -> bool {
     let b = s.as_bytes();
     s.len() == 17 && b[4] == b'-' && b[7] == b'-' && b[10] == b'-'
         && b.iter().enumerate().all(|(i, c)| c.is_ascii_digit() || i == 4 || i == 7 || i == 10)
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn onedrive_wins_over_file_history_over_none() {
+        assert_eq!(windows_from(true, true)["kind"], "onedrive");
+        assert_eq!(windows_from(false, true)["kind"], "file history");
+        assert_eq!(windows_from(false, false)["kind"], "none");
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

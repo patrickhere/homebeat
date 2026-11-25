@@ -14,9 +14,12 @@ very early days. what exists today:
   battery, security, updates, backup) keeps its last answer for its own
   window, so `softwareupdate -l` talks to apple once a day, not every
   15 minutes. the server tunes the interval. `homebeat install` puts a
-  launchd daemon (mac) or systemd service (linux) behind sudo, and
-  `uninstall` takes it back out
-- identity and config as root-only 0600 files in the state dir
+  launchd daemon (mac), systemd service (linux) or scheduled task
+  (windows) behind sudo/admin, and `uninstall` takes it back out
+- all three platforms collect for real: system_profiler on mac, /sys and
+  `who` on linux, powershell on windows (the same reads the one-shot
+  checkup scripts proved out). identity and config as root-only 0600
+  files in the state dir
 - the server: token-gated enroll, device-auth check-ins, traffic-light
   flags computed server-side, an admin page for devices and enroll tokens,
   sqlite storage. run it with `HOMEBEAT_LISTEN`, `HOMEBEAT_DB`,

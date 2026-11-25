@@ -1,17 +1,64 @@
 use serde_json::{json, Value};
 use std::process::Command;
 
-/// which system updates are waiting and when the last one landed.
-/// mac only for now: the linux family box has no distro yet, so a
-/// per-distro collector waits for a real machine to prove against.
-/// note the cost: `softwareupdate -l` talks to apple and can take 30s+,
-/// so a check that includes it is a slow one. per-category scheduling
-/// (the daemon) is what makes this cheap later.
+/// which system updates are waiting and when the last one landed. mac asks
+/// apple, windows asks the windows update session itself; linux stays null
+/// until the family box has a distro to prove against. note the cost: both
+/// talks can take 30s+, so per-category scheduling (the daemon's cache) is
+/// what makes this cheap.
 pub fn collect() -> Value {
     #[cfg(target_os = "macos")]
     return mac();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    return windows();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     Value::Null
+}
+
+#[cfg(target_os = "windows")]
+fn windows() -> Value {
+    // the one-shot script's proven query: pending update titles plus the
+    // newest successful install, defender definitions excluded
+    let script = r#"
+$out = @{ pending = @(); last_installed = $null }
+try {
+    $session = New-Object -ComObject Microsoft.Update.Session
+    $searcher = $session.CreateUpdateSearcher()
+    try {
+        $result = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+        foreach ($u in $result.Updates) { $out.pending += [string]$u.Title }
+    } catch { }
+    try {
+        $count = $searcher.GetTotalHistoryCount()
+        if ($count -gt 0) {
+            $newest = $null
+            foreach ($h in $searcher.QueryHistory(0, [math]::Min($count, 200))) {
+                if ($h.ResultCode -eq 2 -and $h.Operation -eq 1 -and $h.Title -notmatch 'Security Intelligence|Definition Update|Defender Antivirus') {
+                    if ($null -eq $newest -or $h.Date -gt $newest) { $newest = $h.Date }
+                }
+            }
+            if ($newest) { $out.last_installed = $newest.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+        }
+    } catch { }
+} catch { }
+$out | ConvertTo-Json -Compress
+"#;
+    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output();
+    let data: Value = match out {
+        Ok(o) if o.status.success() => match serde_json::from_slice(&o.stdout) {
+            Ok(v) => v,
+            Err(_) => return Value::Null,
+        },
+        _ => return Value::Null,
+    };
+    let pending: Vec<String> = data["pending"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str).filter(|t| !t.is_empty())
+        .map(|t| t.chars().take(300).collect())
+        .take(200).collect();
+    json!({
+        "pending": pending,
+        "last_installed": data["last_installed"].as_str().map(|s| s.chars().take(40).collect()),
+    })
 }
 
 #[cfg(target_os = "macos")]

@@ -2,9 +2,9 @@ use serde_json::{json, Value};
 use std::process::Command;
 
 /// who is logged in and whether they can administer the machine. the agent
-/// runs as a system service, so "who am i" would answer root; the family
-/// member is whoever owns the console (mac: /dev/console, linux: `who`).
-/// `id` itself works the same on both platforms.
+/// runs as a system service, so "who am i" would answer root on unix; the
+/// family member is whoever owns the console (mac: /dev/console, linux:
+/// `who`). windows reports the session user and the admin sid.
 pub fn collect() -> Value {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -12,7 +12,16 @@ pub fn collect() -> Value {
         let groups = capture(|| Command::new("id").args(["-Gn", &user]).output());
         parse(&user, &groups)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let groups = capture(|| Command::new("whoami").args(["/groups", "/fo", "csv"]).output());
+        // the administrators sid in the group list: a uac-filtered token
+        // still lists it, exactly like the one-shot script proved
+        let is_admin = groups.contains("S-1-5-32-544");
+        parse(&user, &if is_admin { "admin".into() } else { String::new() })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     Value::Null
 }
 

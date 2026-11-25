@@ -5,7 +5,12 @@
 use std::process::Command;
 
 pub const LABEL: &str = "dev.homebeat.agent";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub const BIN: &str = "/usr/local/bin/homebeat";
+#[cfg(target_os = "windows")]
+pub const BIN: &str = r"C:\ProgramData\homebeat\homebeat.exe";
+#[cfg(target_os = "windows")]
+pub const TASK_NAME: &str = "homebeat";
 
 #[cfg(target_os = "macos")]
 pub const PLIST_PATH: &str = "/Library/LaunchDaemons/dev.homebeat.agent.plist";
@@ -60,12 +65,22 @@ WantedBy=multi-user.target
 "#)
 }
 
-/// root check without a libc dependency: `id -u` answers 0 or not
+/// root/admin check without a libc dependency. unix asks `id -u`; windows
+/// asks `net session`, which only an elevated shell can answer.
 pub fn is_root() -> bool {
-    Command::new("id").arg("-u").output().ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
-        .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        Command::new("net").args(["session"]).output().ok()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("id").arg("-u").output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

@@ -161,12 +161,48 @@ fn os() -> Value {
 
 #[cfg(target_os = "windows")]
 fn uptime_seconds() -> Option<u64> {
-    None
+    // powershell's CIM query answers seconds since boot directly
+    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command",
+        "$b=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; [int]((Get-Date)-$b).TotalSeconds"])
+        .output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    text.parse().ok()
 }
 
 #[cfg(target_os = "windows")]
 fn disks() -> Value {
-    Value::Null
+    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command",
+        "Get-Volume | Where-Object {$_.DriveLetter -and $_.DriveType -eq 'Fixed'} | \
+         Select-Object DriveLetter,Size,SizeRemaining,HealthStatus | ConvertTo-Json -Compress"])
+        .output();
+    let data: Value = match out {
+        Ok(o) if o.status.success() => match serde_json::from_slice(&o.stdout) {
+            Ok(v) => v,
+            Err(_) => return Value::Null,
+        },
+        _ => return Value::Null,
+    };
+    // ConvertTo-Json gives one object for a single volume, an array for many
+    let volumes: Vec<&Value> = match &data {
+        Value::Array(a) => a.iter().collect(),
+        Value::Object(_) => vec![&data],
+        _ => return Value::Null,
+    };
+    let mut rows = Vec::new();
+    for v in volumes {
+        let letter = v["DriveLetter"].as_str().unwrap_or_default().to_string();
+        if letter.is_empty() {
+            continue;
+        }
+        rows.push(json!({
+            "name": format!("{letter}:"),
+            "kind": "volume",
+            "size_gb": v["Size"].as_f64().map(|b| b / 1_073_741_824.0),
+            "free_gb": v["SizeRemaining"].as_f64().map(|b| b / 1_073_741_824.0),
+            "health": v["HealthStatus"].as_str(),
+        }));
+    }
+    if rows.is_empty() { Value::Null } else { Value::Array(rows) }
 }
 
 fn os_name(os: &Value) -> Value {

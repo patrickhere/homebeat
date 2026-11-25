@@ -2,14 +2,17 @@ use serde_json::{json, Value};
 use std::process::Command;
 
 /// the built-in safety switches: antivirus, firewall, disk encryption.
-/// mac reads its four system commands; linux checks ufw when it exists and
-/// leaves the rest honest nulls - there is no universal linux answer yet.
+/// mac reads its four system commands; windows asks one powershell for
+/// everything and decodes it here; linux checks ufw when it exists and
+/// leaves the rest honest nulls.
 pub fn collect() -> Value {
     #[cfg(target_os = "macos")]
     return mac();
     #[cfg(target_os = "linux")]
     return linux();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    return windows();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     Value::Null
 }
 
@@ -78,6 +81,157 @@ fn linux() -> Value {
         "tpm_version": Value::Null,
         "secure_boot": Value::Null,
     })
+}
+
+#[cfg(target_os = "windows")]
+fn windows() -> Value {
+    // one powershell visit for all of it: av products, defender, firewall
+    // profiles, bitlocker (the shell trick, no admin needed), secure boot,
+    // tpm. the one-shot script proved every one of these reads out.
+    let script = r#"
+$avs = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue) |
+    ForEach-Object { @{ name = [string]$_.displayName; state = [int]$_.productState } }
+$mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
+$fw = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue) | ForEach-Object { @{ profile = [string]$_.Name; enabled = [bool]$_.Enabled } }
+$bl = $null
+try { $bl = (New-Object -ComObject Shell.Application).NameSpace("$($env:SystemDrive)\").Self.ExtendedProperty('System.Volume.BitLockerProtection') } catch { }
+$sb = $null
+try { $sb = [int](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction SilentlyContinue).UEFISecureBootEnabled } catch { }
+[ordered]@{
+    avs = $avs
+    defender = if ($mp) { @{ enabled = [bool]$mp.AntivirusEnabled; realtime = [bool]$mp.RealTimeProtectionEnabled; sig_days = [math]::Round(((Get-Date) - $mp.AntivirusSignatureLastUpdated).TotalDays, 1) } } else { $null }
+    firewall = $fw
+    bitlocker = $bl
+    secure_boot = $sb
+} | ConvertTo-Json -Compress -Depth 4
+"#;
+    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output();
+    let data: Value = match out {
+        Ok(o) if o.status.success() => match serde_json::from_slice(&o.stdout) {
+            Ok(v) => v,
+            Err(_) => return Value::Null,
+        },
+        _ => return Value::Null,
+    };
+    parse(&data)
+}
+
+/// testable core over the powershell json
+#[cfg(target_os = "windows")]
+fn parse(data: &Value) -> Value {
+    // av products report a packed productState int; the hex middle byte
+    // says on/off, the last byte says up to date
+    let mut names: Vec<String> = Vec::new();
+    let mut enabled: Option<bool> = None;
+    let mut uptodate: Option<bool> = None;
+    for av in data["avs"].as_array().into_iter().flatten() {
+        let name = av["name"].as_str().unwrap_or_default().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        names.push(name);
+        let Some(state) = av["state"].as_i64() else { continue };
+        let hex = format!("{state:06x}");
+        if hex.len() >= 6 {
+            let on = matches!(&hex[2..4], "10" | "11");
+            let current = hex[4..6] == "00";
+            if on {
+                enabled = Some(true);
+                uptodate = uptodate.or(Some(current));
+            } else if enabled.is_none() {
+                enabled = Some(false);
+            }
+        }
+    }
+    let defender = &data["defender"];
+    if defender.is_object() {
+        if names.is_empty() {
+            names.push("Microsoft Defender".into());
+        }
+        if enabled.is_none() {
+            enabled = defender["enabled"].as_bool()
+                .and_then(|e| if e { defender["realtime"].as_bool() } else { Some(false) });
+        }
+        if uptodate.is_none() {
+            uptodate = defender["sig_days"].as_f64().map(|d| d < 7.0);
+        }
+    }
+    let firewall_on = data["firewall"].as_array()
+        .filter(|a| !a.is_empty())
+        .map(|a| a.iter().all(|p| p["enabled"] == Value::Bool(true)));
+    // bitlocker's shell property: 0/2/4 are off states, 1/6 on, 3 encrypting,
+    // 5 suspended
+    let enc = match data["bitlocker"].as_i64() {
+        Some(1) | Some(6) => Some("on"),
+        Some(3) => Some("on (encrypting)"),
+        Some(5) => Some("suspended"),
+        Some(2) => Some("off"),
+        Some(4) => Some("off (decrypting)"),
+        Some(0) => Some("not available"),
+        _ => None,
+    };
+    json!({
+        "av_name": names.join(", "),
+        "av_enabled": enabled,
+        "av_uptodate": uptodate,
+        "firewall_on": firewall_on,
+        "disk_encryption": enc,
+        "gatekeeper": Value::Null,
+        "sip": Value::Null,
+        "xprotect_version": Value::Null,
+        "tpm_version": Value::Null,
+        "secure_boot": data["secure_boot"].as_i64().map(|v| v == 1),
+    })
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defender_on_and_current_with_firewall_parsers() {
+        // productState 397568 hex 061010 00: on, current - a real defender shape
+        let data = json!({
+            "avs": [{"name": "Windows Defender", "state": 397568}],
+            "defender": {"enabled": true, "realtime": true, "sig_days": 0.4},
+            "firewall": [{"profile": "Domain", "enabled": true}, {"profile": "Public", "enabled": true}],
+            "bitlocker": 6,
+            "secure_boot": 1,
+        });
+        let v = parse(&data);
+        assert_eq!(v["av_name"], "Windows Defender");
+        assert_eq!(v["av_enabled"], true);
+        assert_eq!(v["av_uptodate"], true);
+        assert_eq!(v["firewall_on"], true);
+        assert_eq!(v["disk_encryption"], "on");
+        assert_eq!(v["secure_boot"], true);
+    }
+
+    #[test]
+    fn a_disabled_av_and_one_open_firewall_profile_report_off() {
+        let data = json!({
+            "avs": [{"name": "Third-party AV", "state": 262144}], // hex 040000: off
+            "defender": null,
+            "firewall": [{"profile": "Domain", "enabled": true}, {"profile": "Public", "enabled": false}],
+            "bitlocker": 2,
+            "secure_boot": 0,
+        });
+        let v = parse(&data);
+        assert_eq!(v["av_enabled"], false);
+        assert_eq!(v["firewall_on"], false);
+        assert_eq!(v["disk_encryption"], "off");
+        assert_eq!(v["secure_boot"], false);
+    }
+
+    #[test]
+    fn nothing_answered_is_nulls_not_guesses() {
+        let v = parse(&json!({}));
+        assert_eq!(v["av_enabled"], Value::Null);
+        assert_eq!(v["firewall_on"], Value::Null);
+        assert_eq!(v["disk_encryption"], Value::Null);
+        assert_eq!(v["secure_boot"], Value::Null);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

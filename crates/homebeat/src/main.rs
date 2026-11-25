@@ -155,6 +155,9 @@ fn daemon() -> ExitCode {
 /// copy the running binary into place and start the os service
 fn install() -> ExitCode {
     if !homebeat_core::service::is_root() {
+        #[cfg(windows)]
+        return fail("install needs an elevated shell. right-click your terminal, run as administrator".into());
+        #[cfg(not(windows))]
         return fail("install needs root. run: sudo homebeat install".into());
     }
     let exe = match env::current_exe() {
@@ -210,8 +213,30 @@ fn install() -> ExitCode {
         }
         println!("installed. the agent runs at boot as the homebeat service");
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    eprintln!("windows install arrives with the windows collectors");
+    #[cfg(target_os = "windows")]
+    {
+        // the state dir is also the binary's home; schtasks starts it at
+        // boot as SYSTEM
+        if let Some(parent) = std::path::Path::new(homebeat_core::service::BIN).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::copy(&exe, homebeat_core::service::BIN) {
+            return fail(format!("could not copy the binary: {e}"));
+        }
+        let quoted = format!("\"{}\" daemon", homebeat_core::service::BIN);
+        let out = std::process::Command::new("schtasks").args([
+            "/Create", "/F", "/TN", homebeat_core::service::TASK_NAME,
+            "/TR", &quoted, "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST"]).output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => return fail(format!("schtasks said no: {}",
+                String::from_utf8_lossy(&o.stdout))),
+            Err(e) => return fail(format!("schtasks would not run: {e}")),
+        }
+        let _ = std::process::Command::new("schtasks").args(["/Run", "/TN",
+            homebeat_core::service::TASK_NAME]).output();
+        println!("installed. the agent starts at boot as the homebeat task");
+    }
     ExitCode::SUCCESS
 }
 
@@ -219,6 +244,9 @@ fn install() -> ExitCode {
 /// the state dir; removing those is a person's choice, not a command's.
 fn uninstall() -> ExitCode {
     if !homebeat_core::service::is_root() {
+        #[cfg(windows)]
+        return fail("uninstall needs an elevated shell. right-click your terminal, run as administrator".into());
+        #[cfg(not(windows))]
         return fail("uninstall needs root. run: sudo homebeat uninstall".into());
     }
     #[cfg(target_os = "macos")]
@@ -236,9 +264,15 @@ fn uninstall() -> ExitCode {
         let _ = std::process::Command::new("systemctl").args(["daemon-reload"]).output();
         println!("service stopped and removed");
     }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("schtasks").args(["/End", "/TN",
+            homebeat_core::service::TASK_NAME]).output();
+        let _ = std::process::Command::new("schtasks").args(["/Delete", "/F", "/TN",
+            homebeat_core::service::TASK_NAME]).output();
+        println!("task stopped and removed");
+    }
     let _ = std::fs::remove_file(homebeat_core::service::BIN);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    eprintln!("windows uninstall arrives with the windows collectors");
     if let Ok(dir) = homebeat_core::state_dir() {
         println!("the agent's identity files are still in {} - remove that folder to forget this machine",
                  dir.display());
@@ -256,7 +290,11 @@ fn status() -> ExitCode {
     let installed = std::path::Path::new(homebeat_core::service::PLIST_PATH).exists();
     #[cfg(target_os = "linux")]
     let installed = std::path::Path::new(homebeat_core::service::UNIT_PATH).exists();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    let installed = std::process::Command::new("schtasks")
+        .args(["/Query", "/TN", homebeat_core::service::TASK_NAME]).output()
+        .map(|o| o.status.success()).unwrap_or(false);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let installed = false;
     println!("service: {}", if installed { "installed" } else { "not installed" });
     ExitCode::SUCCESS
