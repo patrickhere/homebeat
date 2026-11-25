@@ -1,8 +1,9 @@
 use crate::{api, store, App};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use base64::Engine;
+use serde_json::json;
 
 /// GET / - the one page a family admin needs: every computer and its light
 pub async fn index(State(app): State<App>) -> Response {
@@ -46,12 +47,20 @@ pub async fn tokens(State(app): State<App>, headers: HeaderMap) -> Response {
     tokens_page(&app, None, "")
 }
 
-/// POST /tokens - mint; the raw token is shown exactly once
+/// POST /tokens - mint; the raw token is shown exactly once. a browser
+/// gets the page; anything asking for json (a script, the round-2 lab run)
+/// gets the token alone.
 pub async fn mint_token(State(app): State<App>, headers: HeaderMap) -> Response {
     if let Some(r) = require_admin(&app, &headers) {
         return r;
     }
     let raw = app.store.mint_enroll_token(api::now_epoch(), "");
+    let wants_json = headers.get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+    if wants_json {
+        return (StatusCode::OK, Json(json!({ "token": raw }))).into_response();
+    }
     tokens_page(&app, Some(&raw), "")
 }
 
