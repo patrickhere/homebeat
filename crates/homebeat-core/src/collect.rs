@@ -12,14 +12,14 @@ pub fn checkin_body() -> Value {
         "collected_at": iso_now(),
         "agent_version": crate::VERSION,
         "hostname": hostname(),
-        "account": null,
+        "account": crate::account::collect(),
         "uptime_seconds": uptime(),
         "os": os(),
         "disks": disks(),
-        "battery": null,
-        "security": null,
-        "updates": null,
-        "backup": null,
+        "battery": crate::battery::collect(),
+        "security": crate::security::collect(),
+        "updates": crate::updates::collect(),
+        "backup": crate::backup::collect(),
     })
 }
 
@@ -286,9 +286,16 @@ mod tests {
             else { "windows" });
         // collected_at parses back as a date-looking string
         assert!(body["collected_at"].as_str().unwrap().ends_with('Z'));
-        // the not-yet-collected fields are explicit nulls, never missing
-        for key in ["battery", "security", "updates", "backup", "account"] {
-            assert!(body[key].is_null(), "{key}");
+        // the collectors that exist on this platform send real shapes:
+        // account always, battery reports presence, security has the av name
+        assert!(body["account"].is_object());
+        assert!(body["account"]["is_admin"].is_boolean());
+        assert!(body["battery"].get("present").is_some());
+        if cfg!(target_os = "macos") {
+            assert!(body["security"].is_object());
+            assert_eq!(body["security"]["av_name"], "xprotect");
+            assert!(body["updates"]["pending"].is_array());
+            assert!(body["backup"].get("kind").is_some());
         }
     }
 }

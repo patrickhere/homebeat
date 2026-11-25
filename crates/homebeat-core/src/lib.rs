@@ -2,9 +2,14 @@
 //! version + state dir for now; collectors, the sqlite store and the
 //! server client land here as the build proceeds.
 
+pub mod account;
+pub mod backup;
+pub mod battery;
 pub mod client;
 pub mod collect;
 pub mod identity;
+pub mod security;
+pub mod updates;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
