@@ -44,3 +44,27 @@ and in the environment: `HOMEBEAT_TRUST_PROXY=1`.
 2. on each family machine: the install one-liner, then
    `sudo homebeat enroll https://beat.example.com <token>`
 3. the machines appear on the front page within their first check-in
+
+## nixos
+
+`homebeat install` refuses on nixos: the nix store owns /etc/systemd/system,
+and a unit file written by hand would not survive a rebuild anyway. declare
+the service instead:
+
+```nix
+# configuration.nix
+systemd.services.homebeat = {
+  description = "homebeat agent";
+  after = [ "network-online.target" ];
+  wantedBy = [ "multi-user.target" ];
+  serviceConfig = {
+    ExecStart = "/var/lib/homebeat/bin/homebeat daemon";
+    Restart = "on-failure";
+    RestartSec = 60;
+  };
+};
+```
+
+put the binary under /var/lib/homebeat/bin, enroll by hand once
+(`sudo homebeat enroll ...`), and rebuild. the agent's state lives beside
+the binary.

@@ -225,7 +225,20 @@ fn install() -> ExitCode {
         Err(e) => return fail(format!("could not find my own binary: {e}")),
     };
     let bin = homebeat_core::service::BIN;
-    // some distros (nixos) ship without /usr/local/bin: make it, then say
+    // nixos manages /etc/systemd/system from the store: writing a unit
+    // there is impossible and shouldn't be tried. a nixos module is the
+    // way; refuse with the pointer instead of failing halfway.
+    #[cfg(target_os = "linux")]
+    {
+        let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+        if os_release.contains("ID=nixos") {
+            eprintln!("nixos manages services from the nix store, so homebeat install does not \
+                       work here. declare the unit in your nixos configuration instead (see \
+                       docs/DEPLOY.md), or run the daemon by hand.");
+            return ExitCode::from(2);
+        }
+    }
+    // some distros ship without /usr/local/bin: make it, then say
     // which step failed if the copy still refuses
     if let Some(parent) = std::path::Path::new(bin).parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -245,15 +258,25 @@ fn install() -> ExitCode {
         }
         let plist = homebeat_core::service::plist(&log.to_string_lossy());
         if let Err(e) = std::fs::write(homebeat_core::service::PLIST_PATH, plist) {
+            // a failed install must not leave a binary that uninstall
+            // will then swear is not there
+            let _ = std::fs::remove_file(bin);
             return fail(format!("could not write the launchd plist: {e}"));
         }
         let out = std::process::Command::new("launchctl")
             .args(["bootstrap", "system", homebeat_core::service::PLIST_PATH]).output();
         match out {
             Ok(o) if o.status.success() => {}
-            Ok(o) => return fail(format!("launchctl said no: {}",
-                String::from_utf8_lossy(&o.stderr))),
-            Err(e) => return fail(format!("launchctl would not run: {e}")),
+            Ok(o) => {
+                let _ = std::fs::remove_file(homebeat_core::service::PLIST_PATH);
+                let _ = std::fs::remove_file(bin);
+                return fail(format!("launchctl said no: {}",
+                    String::from_utf8_lossy(&o.stderr)));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(bin);
+                return fail(format!("launchctl would not run: {e}"));
+            }
         }
         println!("installed. the agent runs at boot as {} and logs to {}",
                  homebeat_core::service::LABEL, log.display());
@@ -262,21 +285,35 @@ fn install() -> ExitCode {
     {
         let unit = homebeat_core::service::unit();
         if let Err(e) = std::fs::write(homebeat_core::service::UNIT_PATH, unit) {
+            // a failed install must not leave a binary that uninstall
+            // will then swear is not there
+            let _ = std::fs::remove_file(bin);
             return fail(format!("could not write the systemd unit: {e}"));
         }
         let out = std::process::Command::new("systemctl")
             .args(["daemon-reload"]).output();
         match out {
             Ok(o) if o.status.success() => {}
-            _ => return fail("systemctl daemon-reload said no".into()),
+            _ => {
+                let _ = std::fs::remove_file(homebeat_core::service::UNIT_PATH);
+                let _ = std::fs::remove_file(bin);
+                return fail("systemctl daemon-reload said no".into());
+            }
         }
         let out = std::process::Command::new("systemctl")
             .args(["enable", "--now", "homebeat"]).output();
         match out {
             Ok(o) if o.status.success() => {}
-            Ok(o) => return fail(format!("systemctl said no: {}",
-                String::from_utf8_lossy(&o.stderr))),
-            Err(e) => return fail(format!("systemctl would not run: {e}")),
+            Ok(o) => {
+                let _ = std::fs::remove_file(homebeat_core::service::UNIT_PATH);
+                let _ = std::fs::remove_file(bin);
+                return fail(format!("systemctl said no: {}",
+                    String::from_utf8_lossy(&o.stderr)));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(bin);
+                return fail(format!("systemctl would not run: {e}"));
+            }
         }
         println!("installed. the agent runs at boot as the homebeat service");
     }
