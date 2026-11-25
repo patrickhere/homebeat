@@ -1,0 +1,336 @@
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+use std::sync::Mutex;
+
+pub struct Store {
+    pub db: Mutex<Connection>,
+}
+
+/// constant-time compare so token/secret checks don't leak by timing
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub fn hash(secret: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(secret.as_bytes());
+    hex(&h.finalize())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+pub fn random_hex(n_bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buf = vec![0u8; n_bytes];
+    rand::rng().fill_bytes(&mut buf);
+    hex(&buf)
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS devices (
+  id TEXT PRIMARY KEY,
+  secret_hash TEXT NOT NULL,
+  hostname TEXT NOT NULL DEFAULT '',
+  platform TEXT NOT NULL DEFAULT '',
+  os_name TEXT NOT NULL DEFAULT '',
+  agent_version TEXT NOT NULL DEFAULT '',
+  flags TEXT NOT NULL DEFAULT '[]',
+  last_light TEXT NOT NULL DEFAULT 'green',
+  checkin_interval INTEGER NOT NULL DEFAULT 900,
+  first_seen REAL NOT NULL,
+  last_seen REAL NOT NULL,
+  last_checkin REAL
+);
+CREATE INDEX IF NOT EXISTS devices_first_seen ON devices(first_seen);
+CREATE TABLE IF NOT EXISTS checkins (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  ts REAL NOT NULL,
+  data TEXT NOT NULL,
+  flags TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS checkins_device_ts ON checkins(device_id, ts);
+CREATE TABLE IF NOT EXISTS enroll_tokens (
+  hash TEXT PRIMARY KEY,
+  created REAL NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS checkin_daily (
+  device_id TEXT NOT NULL,
+  day INTEGER NOT NULL,
+  count INTEGER NOT NULL,
+  worst TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (device_id, day)
+);
+";
+
+pub const NEW_DEVICES_PER_DAY: i64 = 5;
+pub const CHECKIN_MIN: i64 = 300;
+pub const CHECKIN_MAX: i64 = 86400;
+pub const DEFAULT_INTERVAL: i64 = 900;
+
+impl Store {
+    pub fn open(path: &str) -> Result<Self, String> {
+        let db = Connection::open(path).map_err(|e| e.to_string())?;
+        db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
+            .map_err(|e| e.to_string())?;
+        Ok(Store { db: Mutex::new(db) })
+    }
+
+    fn meta(&self, db: &Connection, key: &str) -> Option<String> {
+        db.query_row("SELECT v FROM meta WHERE k = ?1", [key], |r| r.get(0)).ok()
+    }
+
+    fn set_meta(&self, db: &Connection, key: &str, value: Option<f64>) {
+        let _ = match value {
+            Some(v) => db.execute("INSERT INTO meta(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", rusqlite::params![key, v.to_string()]),
+            None => db.execute("INSERT INTO meta(k, v) VALUES(?1, NULL) ON CONFLICT(k) DO UPDATE SET v = NULL", rusqlite::params![key]),
+        };
+    }
+
+    pub fn enroll_token_ok(&self, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        let db = self.db.lock().unwrap();
+        let Ok(mut rows) = db.prepare("SELECT hash, revoked FROM enroll_tokens") else { return false };
+        let Ok(iter) = rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) else { return false };
+        let given = hash(token);
+        for row in iter.flatten() {
+            let (h, revoked) = row;
+            if revoked == 0 && ct_eq(h.as_bytes(), given.as_bytes()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// raw token shown once; only its hash is kept
+    pub fn mint_enroll_token(&self, now: f64, note: &str) -> String {
+        let token = random_hex(32);
+        let db = self.db.lock().unwrap();
+        let note: String = note.chars().take(200).collect();
+        let _ = db.execute("INSERT INTO enroll_tokens(hash, created, note) VALUES(?1, ?2, ?3)",
+                           rusqlite::params![hash(&token), now, note]);
+        token
+    }
+
+    pub fn revoke_enroll_token(&self, token_hash: &str) -> bool {
+        let db = self.db.lock().unwrap();
+        db.execute("UPDATE enroll_tokens SET revoked = 1 WHERE hash = ?1", [token_hash])
+            .map(|n| n > 0).unwrap_or(false)
+    }
+
+    pub fn list_enroll_tokens(&self) -> Vec<(String, f64, bool, String)> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut rows) = db.prepare("SELECT hash, created, revoked, note FROM enroll_tokens ORDER BY created DESC") else { return vec![] };
+        let Ok(iter) = rows.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)? != 0, r.get::<_, String>(3)?))
+        }) else { return vec![] };
+        iter.flatten().collect()
+    }
+
+    /// ('ok', id, secret) | ('tripped', -, -) when the daily cap is hit.
+    /// the 6th new device in 24h pauses new-device creation until lifted.
+    pub fn register_agent_device(&self, now: f64, hostname: &str, platform: &str,
+                                 os_name: &str, agent_version: &str) -> Result<(String, String), ()> {
+        let db = self.db.lock().unwrap();
+        if let Some(paused) = self.meta(&db, "new_devices_paused_at") {
+            if now - paused.parse::<f64>().unwrap_or(0.0) < 86400.0 {
+                return Err(());
+            }
+        }
+        self.set_meta(&db, "new_devices_paused_at", None); // an expired pause: a new trip alerts again
+        let resumed = self.meta(&db, "new_devices_resumed_at")
+            .and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        let since = (now - 86400.0).max(resumed);
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM devices WHERE first_seen > ?1", [since], |r| r.get(0))
+            .unwrap_or(0);
+        if count >= NEW_DEVICES_PER_DAY {
+            self.set_meta(&db, "new_devices_paused_at", Some(now));
+            return Err(());
+        }
+        let device_id = random_hex(8);
+        let secret = random_hex(32);
+        db.execute(
+            "INSERT INTO devices(id, secret_hash, hostname, platform, os_name, agent_version, first_seen, last_seen) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![device_id, hash(&secret), hostname, platform, os_name, agent_version, now, now])
+            .map_err(|_| ())?;
+        Ok((device_id, secret))
+    }
+
+    /// device auth: (id, secret) -> the stored interval, or None
+    pub fn auth_device(&self, device_id: &str, secret: &str) -> Option<i64> {
+        let db = self.db.lock().unwrap();
+        let row: Option<(String, i64)> = db.query_row(
+            "SELECT secret_hash, checkin_interval FROM devices WHERE id = ?1", [device_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).ok();
+        let (stored, interval) = row?;
+        if !ct_eq(stored.as_bytes(), hash(secret).as_bytes()) {
+            return None;
+        }
+        Some(interval)
+    }
+
+    /// (last_checkin, last_light) for state-change detection
+    pub fn device_snapshot(&self, device_id: &str) -> Option<(Option<f64>, String)> {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT last_checkin, last_light FROM devices WHERE id = ?1", [device_id],
+                     |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, String>(1)?))).ok()
+    }
+
+    /// one check-in row + the device's live columns
+    pub fn add_checkin(&self, device_id: &str, data: &str, flags: &str, light: &str, now: f64) {
+        let db = self.db.lock().unwrap();
+        let v: serde_json::Value = serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
+        let hostname = v.pointer("/hostname").and_then(|x| x.as_str()).unwrap_or("");
+        let platform = v.pointer("/os/platform").and_then(|x| x.as_str()).unwrap_or("");
+        let name = v.pointer("/os/name").and_then(|x| x.as_str());
+        let version = v.pointer("/os/version").and_then(|x| x.as_str());
+        let os_name: String = [name, version].into_iter().flatten()
+            .map(|s| s.to_string()).collect::<Vec<_>>().join(" ");
+        let agent_version = v.pointer("/agent_version").and_then(|x| x.as_str()).unwrap_or("");
+        let _ = db.execute(
+            "INSERT INTO checkins(device_id, ts, data, flags) VALUES(?1, ?2, ?3, ?4)",
+            rusqlite::params![device_id, now, data, flags]);
+        if let Err(e) = db.execute(
+            "UPDATE devices SET hostname = ?1, platform = ?2, os_name = ?3, agent_version = ?4, \
+             flags = ?5, last_checkin = ?6, last_seen = ?7, last_light = ?8 WHERE id = ?9",
+            rusqlite::params![hostname, platform, os_name, agent_version, flags, now, now, light, device_id]) {
+            eprintln!("checkin device update failed: {e}");
+        }
+    }
+
+    /// raw check-ins live a week, then collapse into one row per device per
+    /// day (count + worst light), kept 90 days.
+    pub fn prune(&self, now: f64) {
+        let db = self.db.lock().unwrap();
+        let cutoff = now - 7.0 * 86400.0;
+        let Ok(mut rows) = db.prepare(
+            "SELECT device_id, CAST(ts / 86400 AS INTEGER) AS day, COUNT(*) AS n, flags \
+             FROM checkins WHERE ts < ?1 GROUP BY device_id, day") else { return };
+        let Ok(iter) = rows.query_map([cutoff], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+        }) else { return };
+        let grouped: Vec<_> = iter.flatten().collect();
+        let rank = |l: &str| match l { "red" => 2, "amber" => 1, _ => 0 };
+        for (device_id, day, n, flags) in grouped {
+            let mut worst = "";
+            let Ok(list) = serde_json::from_str::<serde_json::Value>(&flags) else { continue };
+            for f in list.as_array().into_iter().flatten() {
+                let level = f.get("level").and_then(|x| x.as_str()).unwrap_or("");
+                if rank(level) > rank(worst) {
+                    worst = level;
+                }
+            }
+            let _ = db.execute(
+                "INSERT INTO checkin_daily(device_id, day, count, worst) VALUES(?1, ?2, ?3, ?4) \
+                 ON CONFLICT(device_id, day) DO UPDATE SET count = excluded.count, worst = excluded.worst",
+                rusqlite::params![device_id, day, n, worst]);
+        }
+        let _ = db.execute("DELETE FROM checkins WHERE ts < ?1", [cutoff]);
+        let _ = db.execute("DELETE FROM checkin_daily WHERE day * 86400 < ?1", [now - 90.0 * 86400.0]);
+    }
+
+    pub fn list_devices(&self) -> Vec<Device> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut rows) = db.prepare(
+            "SELECT id, hostname, platform, os_name, agent_version, flags, last_light, last_checkin \
+             FROM devices ORDER BY last_seen DESC") else { return vec![] };
+        let Ok(iter) = rows.query_map([], |r| {
+            Ok(Device {
+                id: r.get(0)?, hostname: r.get(1)?, platform: r.get(2)?, os_name: r.get(3)?,
+                agent_version: r.get(4)?, flags: r.get(5)?, light: r.get(6)?,
+                last_checkin: r.get(7)?,
+            })
+        }) else { return vec![] };
+        iter.flatten().collect()
+    }
+}
+
+#[derive(Clone)]
+pub struct Device {
+    pub id: String,
+    pub hostname: String,
+    pub platform: String,
+    pub os_name: String,
+    pub agent_version: String,
+    pub flags: String,
+    pub light: String,
+    pub last_checkin: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> Store {
+        Store::open(":memory:").unwrap()
+    }
+
+    #[test]
+    fn enroll_tokens_hash_at_rest() {
+        let s = store();
+        let raw = s.mint_enroll_token(100.0, "test");
+        assert!(s.enroll_token_ok(&raw));
+        assert!(!s.enroll_token_ok("nope"));
+        let hash_of = hash(&raw);
+        assert!(s.revoke_enroll_token(&hash_of));
+        assert!(!s.enroll_token_ok(&raw));
+    }
+
+    #[test]
+    fn devices_auth_and_daily_cap() {
+        let s = store();
+        // grab a working credential before the cap trips: a pause blocks new
+        // registrations, but never existing devices
+        let (id, secret) = s.register_agent_device(100.0, "h0", "mac", "macOS", "0.1").unwrap();
+        assert_eq!(s.auth_device(&id, &secret), Some(DEFAULT_INTERVAL));
+        assert_eq!(s.auth_device(&id, "wrong"), None);
+        for i in 1..NEW_DEVICES_PER_DAY {
+            let now = 101.0 + i as f64;
+            s.register_agent_device(now, &format!("h{i}"), "mac", "macOS", "0.1").unwrap();
+        }
+        // the next one trips the cap
+        assert!(s.register_agent_device(200.0, "h6", "mac", "macOS", "0.1").is_err());
+        // and existing devices still authenticate
+        assert_eq!(s.auth_device(&id, &secret), Some(DEFAULT_INTERVAL));
+    }
+
+    #[test]
+    fn checkins_roll_up_after_a_week() {
+        let s = store();
+        let (id, secret) = s.register_agent_device(0.0, "h", "mac", "macOS", "0.1").unwrap();
+        assert!(s.auth_device(&id, &secret).is_some());
+        let body = r#"{"schema":1,"hostname":"h","os":{"platform":"mac"}}"#;
+        for i in 0..5 {
+            s.add_checkin(&id, body, r#"[{"level":"amber","text":"x"}]"#, "amber", 1000.0 + i as f64);
+        }
+        // the live columns follow the check-in: light and flags update on the device row
+        let d = s.list_devices();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].light, "amber");
+        assert_eq!(d[0].flags, r#"[{"level":"amber","text":"x"}]"#);
+        s.prune(7.0 * 86400.0 + 2000.0);
+        let db = s.db.lock().unwrap();
+        let raw: i64 = db.query_row("SELECT COUNT(*) FROM checkins", [], |r| r.get(0)).unwrap();
+        let (n, worst): (i64, String) = db.query_row(
+            "SELECT count, worst FROM checkin_daily WHERE device_id = ?1", [&id],
+            |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(raw, 0);
+        assert_eq!((n, worst.as_str()), (5, "amber"));
+    }
+}

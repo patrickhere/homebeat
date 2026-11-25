@@ -6,25 +6,37 @@ backup before anyone calls you.
 
 very early days. what exists today:
 
-- one cargo workspace: the `homebeat` binary and the `homebeat-core` crate it
-  shares
-- the subcommand skeleton: daemon, enroll, check, update, status, install,
-  uninstall
+- one cargo workspace: the `homebeat` binary, the `homebeat-core` crate it
+  shares, and `homebeat-server`, a standalone backend so homebeat works
+  without any other software
+- the agent: enroll + check-in over https (outbound only), first collectors
+  (os, uptime, disks per platform), identity and config as root-only files
+- the server: token-gated enroll, device-auth check-ins, traffic-light
+  flags computed server-side, an admin page for devices and enroll tokens,
+  sqlite storage. run it with `HOMEBEAT_LISTEN`, `HOMEBEAT_DB`,
+  `HOMEBEAT_ADMIN_PASSWORD`, optional `HOMEBEAT_NTFY` for state-change pings
+- `schema/agent-v1.json`: the check-in contract both the agent and any
+  server implementation speak
 - a per-platform state dir (mac: `/Library/Application Support/homebeat`,
   linux: `/var/lib/homebeat`, windows: `C:\ProgramData\homebeat`) with a
   `HOMEBEAT_STATE_DIR` override for dev and tests
 - ci that builds and tests every target: musl for any-distro linux, both mac
   arches, windows
 
-planned next: collectors, the check-in client, signed self-updates,
-installers.
+planned next: the rest of the collectors (battery, security, updates,
+backup), delta sync, signed self-updates, installers.
 
 ## try it
 
     cargo build
-    ./target/debug/homebeat status
+    ./target/debug/homebeat-server &                 # the backend
+    curl -u :pw -X POST localhost:8787/tokens         # mint an enroll token
+    ./target/debug/homebeat enroll http://localhost:8787 <token>
+    ./target/debug/homebeat check                     # a real check-in
+    open localhost:8787                               # every computer, one page
 
-prints the version and where the agent keeps its state on this platform.
+`./target/debug/homebeat status` prints the version and where the agent
+keeps its state on this platform.
 
 ## the design
 
