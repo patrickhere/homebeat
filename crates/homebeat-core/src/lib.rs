@@ -9,6 +9,7 @@ pub mod client;
 pub mod collect;
 pub mod identity;
 pub mod security;
+pub mod service;
 pub mod updates;
 
 use std::ffi::OsString;

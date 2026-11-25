@@ -30,8 +30,11 @@ fn main() -> ExitCode {
         Some("status") => status(),
         Some("enroll") => enroll(&args[1..]),
         Some("check") => check(),
-        Some(cmd @ ("daemon" | "update" | "install" | "uninstall")) => {
-            eprintln!("homebeat {cmd}: not implemented yet");
+        Some("daemon") => daemon(),
+        Some("install") => install(),
+        Some("uninstall") => uninstall(),
+        Some("update") => {
+            eprintln!("homebeat update: signed updates land with the release pipeline");
             ExitCode::from(2)
         }
         Some(other) => {
@@ -104,12 +107,157 @@ fn fail(e: String) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// the resident loop: collect, check in, sleep, repeat. the server tunes the
+/// interval; a failed check-in is logged and retried on the same schedule -
+/// offline periods are harmless, the server converges when the machine comes
+/// back.
+fn daemon() -> ExitCode {
+    let dir = match homebeat_core::state_dir() {
+        Ok(dir) => dir,
+        Err(e) => return fail(e),
+    };
+    let config = match homebeat_core::identity::Config::load(&dir) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let identity = match homebeat_core::identity::Identity::load(&dir) {
+        Ok(i) => i,
+        Err(_) => return fail("not enrolled. run: homebeat enroll <server_url> <token>".into()),
+    };
+    // dev/tests only: pins the interval and ignores what the server says
+    let pinned = env::var("HOMEBEAT_CHECKIN_INTERVAL").ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|v| v.clamp(2, 86400));
+    let mut interval = pinned.unwrap_or(900);
+    let mut cache = homebeat_core::collect::Cache::default();
+    eprintln!("homebeat daemon: checking in to {}", config.server_url);
+    loop {
+        let body = homebeat_core::collect::checkin_body_with(&mut cache);
+        match homebeat_core::client::checkin(&config.server_url, &identity.device_id,
+                                             &identity.device_secret, body) {
+            Ok(out) => {
+                if pinned.is_none() {
+                    if let Some(i) = out["checkin_interval"].as_u64() {
+                        interval = i.clamp(300, 86400);
+                    }
+                }
+            }
+            Err(e) => eprintln!("check-in failed: {e}"),
+        }
+        // a little jitter so a family of machines doesn't thunder at once
+        let spread = interval / 5;
+        let wobble = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        std::thread::sleep(std::time::Duration::from_secs(interval + (wobble as u64) % spread.max(1)));
+    }
+}
+
+/// copy the running binary into place and start the os service
+fn install() -> ExitCode {
+    if !homebeat_core::service::is_root() {
+        return fail("install needs root. run: sudo homebeat install".into());
+    }
+    let exe = match env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return fail(format!("could not find my own binary: {e}")),
+    };
+    let bin = homebeat_core::service::BIN;
+    if let Err(e) = std::fs::copy(&exe, bin) {
+        return fail(format!("could not copy the binary to {bin}: {e}"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let state = homebeat_core::state_dir().unwrap_or_default();
+        let log = state.join("daemon.log");
+        if let Some(parent) = log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let plist = homebeat_core::service::plist(&log.to_string_lossy());
+        if let Err(e) = std::fs::write(homebeat_core::service::PLIST_PATH, plist) {
+            return fail(format!("could not write the launchd plist: {e}"));
+        }
+        let out = std::process::Command::new("launchctl")
+            .args(["bootstrap", "system", homebeat_core::service::PLIST_PATH]).output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => return fail(format!("launchctl said no: {}",
+                String::from_utf8_lossy(&o.stderr))),
+            Err(e) => return fail(format!("launchctl would not run: {e}")),
+        }
+        println!("installed. the agent runs at boot as {} and logs to {}",
+                 homebeat_core::service::LABEL, log.display());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let unit = homebeat_core::service::unit();
+        if let Err(e) = std::fs::write(homebeat_core::service::UNIT_PATH, unit) {
+            return fail(format!("could not write the systemd unit: {e}"));
+        }
+        let out = std::process::Command::new("systemctl")
+            .args(["daemon-reload"]).output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            _ => return fail("systemctl daemon-reload said no".into()),
+        }
+        let out = std::process::Command::new("systemctl")
+            .args(["enable", "--now", "homebeat"]).output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => return fail(format!("systemctl said no: {}",
+                String::from_utf8_lossy(&o.stderr))),
+            Err(e) => return fail(format!("systemctl would not run: {e}")),
+        }
+        println!("installed. the agent runs at boot as the homebeat service");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    eprintln!("windows install arrives with the windows collectors");
+    ExitCode::SUCCESS
+}
+
+/// stop the service and remove it. identity and collected history stay in
+/// the state dir; removing those is a person's choice, not a command's.
+fn uninstall() -> ExitCode {
+    if !homebeat_core::service::is_root() {
+        return fail("uninstall needs root. run: sudo homebeat uninstall".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootout", "system", homebeat_core::service::PLIST_PATH]).output();
+        let _ = std::fs::remove_file(homebeat_core::service::PLIST_PATH);
+        println!("service stopped and removed");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("systemctl")
+            .args(["disable", "--now", "homebeat"]).output();
+        let _ = std::fs::remove_file(homebeat_core::service::UNIT_PATH);
+        let _ = std::process::Command::new("systemctl").args(["daemon-reload"]).output();
+        println!("service stopped and removed");
+    }
+    let _ = std::fs::remove_file(homebeat_core::service::BIN);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    eprintln!("windows uninstall arrives with the windows collectors");
+    if let Ok(dir) = homebeat_core::state_dir() {
+        println!("the agent's identity files are still in {} - remove that folder to forget this machine",
+                 dir.display());
+    }
+    ExitCode::SUCCESS
+}
+
 fn status() -> ExitCode {
     println!("homebeat {}", homebeat_core::VERSION);
     match homebeat_core::state_dir() {
         Ok(dir) => println!("state dir: {}", dir.display()),
         Err(e) => println!("state dir: unknown ({e})"),
     }
-    println!("service: not installed (stub check)");
+    #[cfg(target_os = "macos")]
+    let installed = std::path::Path::new(homebeat_core::service::PLIST_PATH).exists();
+    #[cfg(target_os = "linux")]
+    let installed = std::path::Path::new(homebeat_core::service::UNIT_PATH).exists();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let installed = false;
+    println!("service: {}", if installed { "installed" } else { "not installed" });
     ExitCode::SUCCESS
 }

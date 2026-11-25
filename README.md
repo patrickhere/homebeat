@@ -9,10 +9,14 @@ very early days. what exists today:
 - one cargo workspace: the `homebeat` binary, the `homebeat-core` crate it
   shares, and `homebeat-server`, a standalone backend so homebeat works
   without any other software
-- the agent: enroll + check-in over https (outbound only), all the v1
-  collectors live (os, uptime, disks, account, battery, security, updates,
-  backup - mac and linux real, windows reports os until its collectors land),
-  identity and config as root-only files
+- the agent: `homebeat daemon` - the resident loop. cheap facts (os, uptime,
+  account) are collected every check-in; anything expensive (disks,
+  battery, security, updates, backup) keeps its last answer for its own
+  window, so `softwareupdate -l` talks to apple once a day, not every
+  15 minutes. the server tunes the interval. `homebeat install` puts a
+  launchd daemon (mac) or systemd service (linux) behind sudo, and
+  `uninstall` takes it back out
+- identity and config as root-only 0600 files in the state dir
 - the server: token-gated enroll, device-auth check-ins, traffic-light
   flags computed server-side, an admin page for devices and enroll tokens,
   sqlite storage. run it with `HOMEBEAT_LISTEN`, `HOMEBEAT_DB`,
@@ -25,9 +29,8 @@ very early days. what exists today:
 - ci that builds and tests every target: musl for any-distro linux, both mac
   arches, windows
 
-planned next: the daemon with per-category scheduling (a check-in runs cheap
-collectors every time; softwareupdate talks to apple, so it runs on its own
-slower timer), delta sync, signed self-updates, installers.
+planned next: windows collectors and its install (task scheduler), signed
+self-updates, the one-line installer, the server's deploy story.
 
 ## try it
 
