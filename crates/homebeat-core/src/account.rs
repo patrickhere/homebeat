@@ -76,11 +76,13 @@ fn valid_name(name: String) -> Option<String> {
 }
 
 /// testable: `quser` prints a header then "USERNAME SESSIONNAME ID STATE..."
-/// per line. the machine account ends in $ and is not a person.
+/// per line. the machine account ends in $ and is not a person; quser
+/// marks the CALLING session with a leading >, which is not part of the
+/// name.
 #[cfg(target_os = "windows")]
 fn quser_user(quser: &str) -> Option<String> {
     for line in quser.lines().skip(1) {
-        let name = line.split_whitespace().next().unwrap_or("");
+        let name = line.split_whitespace().next().unwrap_or("").trim_start_matches('>');
         if !name.is_empty() && !name.ends_with('$') {
             return Some(name.to_string());
         }
@@ -169,6 +171,11 @@ mod windows_tests {
         let q = "USERNAME SESSIONNAME ID STATE IDLE TIME LOGON TIME\n\
                  tester console 2 Active 1:00 11/25/2026 8:00 AM\n";
         assert_eq!(quser_user(q), Some("tester".into()));
+        // quser marks the calling session with ">": same person, not a
+        // different name (caught by the lab in round 3)
+        let current = "USERNAME SESSIONNAME ID STATE IDLE TIME LOGON TIME\n\
+                       >tester console 2 Active 1:00 11/25/2026 8:00 AM\n";
+        assert_eq!(quser_user(current), Some("tester".into()));
         assert_eq!(quser_user("USERNAME SESSIONNAME ID STATE\n"), None);
         assert_eq!(quser_user(""), None);
     }
