@@ -57,7 +57,8 @@ $out | ConvertTo-Json -Compress
         .take(200).collect();
     json!({
         "pending": pending,
-        "last_installed": data["last_installed"].as_str().map(|s| s.chars().take(40).collect()),
+        "last_installed": data["last_installed"].as_str()
+            .map(|s| s.chars().take(40).collect::<String>()),
     })
 }
 

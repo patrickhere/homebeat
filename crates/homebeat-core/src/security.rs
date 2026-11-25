@@ -134,7 +134,7 @@ fn parse(data: &Value) -> Value {
         let hex = format!("{state:06x}");
         if hex.len() >= 6 {
             let on = matches!(&hex[2..4], "10" | "11");
-            let current = hex[4..6] == "00";
+            let current = &hex[4..6] == "00";
             if on {
                 enabled = Some(true);
                 uptodate = uptodate.or(Some(current));
