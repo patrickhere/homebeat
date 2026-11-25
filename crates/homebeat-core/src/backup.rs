@@ -3,17 +3,53 @@ use std::process::Command;
 
 /// whether backups are set up and when the last one ran. macs read time
 /// machine; windows spots onedrive redirection or file history with plain
-/// env + file checks; linux has no universal answer, so it reports null
-/// rather than pretending "none" is the same as "unknown".
+/// env + file checks; linux reads timeshift's snapshot folder, the one
+/// answer common enough to be worth a probe. no probe hits -> null, not
+/// "none": some other tool may exist that this collector cannot see.
 pub fn collect() -> Value {
     #[cfg(target_os = "macos")]
     return mac();
     #[cfg(target_os = "windows")]
     return windows();
     #[cfg(target_os = "linux")]
-    return Value::Null;
+    return linux();
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     Value::Null
+}
+
+/// timeshift names its snapshot folders by the moment they were taken,
+/// so the newest name is the last backup's timestamp with no tool run
+#[cfg(target_os = "linux")]
+fn linux() -> Value {
+    for base in ["/timeshift/snapshots", "/run/timeshift/snapshots"] {
+        let Ok(entries) = std::fs::read_dir(base) else { continue };
+        let mut newest: Option<String> = None;
+        for e in entries.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()) {
+            if let Some(iso) = timeshift_iso(&e) {
+                if newest.as_deref().map(|n| iso.as_str() > n).unwrap_or(true) {
+                    newest = Some(iso);
+                }
+            }
+        }
+        if let Some(last) = newest {
+            return json!({ "kind": "timeshift", "last": last });
+        }
+    }
+    Value::Null
+}
+
+/// testable: "2026-11-20_04-00-01" -> "2026-11-20T04:00:01Z". anything
+/// else a folder might be named is not a snapshot
+#[cfg(target_os = "linux")]
+fn timeshift_iso(name: &str) -> Option<String> {
+    if name.len() != 19 || !name.starts_with("20") || !name.contains('_') {
+        return None;
+    }
+    let (date, time) = name.split_once('_')?;
+    if date.len() != 10 || time.len() != 8 {
+        return None;
+    }
+    Some(format!("{date}T{}Z", time.replace('-', ":")))
 }
 
 /// testable: onedrive shows up in the documents path, file history in its
@@ -123,5 +159,21 @@ mod tests {
     fn tmutil_failures_are_unknown() {
         let v = parse("", "");
         assert_eq!(v["kind"], "unknown");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn timeshift_folder_names_become_dates() {
+        assert_eq!(timeshift_iso("2026-11-20_04-00-01").as_deref(),
+                   Some("2026-11-20T04:00:01Z"));
+        assert_eq!(timeshift_iso("ondemand"), None);
+        assert_eq!(timeshift_iso("scripts"), None);
+        // string compare orders the dates, so a newer snapshot wins
+        assert!(timeshift_iso("2026-11-20_04-00-01").unwrap()
+              > timeshift_iso("2026-11-19_04-00-01").unwrap());
     }
 }

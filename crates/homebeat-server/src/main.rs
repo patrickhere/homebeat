@@ -23,6 +23,9 @@ struct App {
     trust_proxy: bool,
 }
 
+/// a machine this silent is "quiet": off, asleep, or broken
+const QUIET_AFTER: f64 = 24.0 * 3600.0;
+
 impl App {
     /// state-change ping: fire and forget, a dead channel never blocks
     /// a check-in. the db channels come first; the env var stays as a
@@ -117,7 +120,15 @@ fn main() {
         .route("/notifications/{id}/test", post(web::test_notification))
         .route("/api/enroll", post(api::enroll))
         .route("/api/checkin", post(api::checkin))
-        .with_state(app);
+        .with_state(app.clone());
+    // the quiet watcher: a machine that vanishes is the one thing the
+    // dashboard cannot show on its own, because it stopped reporting.
+    // one ping when it goes quiet, its check-ins clear the flag so the
+    // next silence pings again. the scan cadence is an env knob so a
+    // lab can watch it happen in seconds instead of ten-minute waits
+    let scan_every: u64 = std::env::var("HOMEBEAT_QUIET_SCAN")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(600).clamp(5, 3600);
+    let watcher = app.clone();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -127,6 +138,33 @@ fn main() {
                 .await
                 .unwrap_or_else(|e| { eprintln!("cannot listen on {listen}: {e}"); std::process::exit(1); });
             println!("homebeat-server listening on http://{listen} (db: {db_path})");
+            // the quiet watcher on its own os thread: it only reads the
+            // db and fires notifications, never touches the handlers
+            let watcher_state = watcher;
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(scan_every));
+                watch_quiet(&watcher_state);
+            });
             axum::serve(listener, router).await.expect("server");
         });
+}
+
+/// a machine more than a day silent gets exactly one ping; its next
+/// check-in clears the flag so a following silence pings again. a
+/// brand-new machine that has never checked in does not count as quiet
+/// - enroll just happened, give it time
+fn watch_quiet(app: &App) {
+    let now = api::now_epoch();
+    for d in app.store.list_devices() {
+        if d.quiet_alerted {
+            continue;
+        }
+        let Some(last) = d.last_checkin else { continue };
+        if now - last > QUIET_AFTER {
+            app.store.mark_quiet_alerted(&d.id);
+            let who = if d.hostname.is_empty() { &d.id } else { &d.hostname };
+            app.notify(&format!("quiet: {who}"),
+                "no check-in for more than a day. off, asleep, or something is wrong?");
+        }
+    }
 }

@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS devices (
   checkin_interval INTEGER NOT NULL DEFAULT 900,
   first_seen REAL NOT NULL,
   last_seen REAL NOT NULL,
-  last_checkin REAL
+  last_checkin REAL,
+  quiet_alerted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS devices_first_seen ON devices(first_seen);
 CREATE TABLE IF NOT EXISTS checkins (
@@ -112,6 +113,7 @@ impl Store {
         let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN used_at REAL", []);
         let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0", []);
         let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN budget INTEGER NOT NULL DEFAULT 5", []);
+        let _ = db.execute("ALTER TABLE devices ADD COLUMN quiet_alerted INTEGER NOT NULL DEFAULT 0", []);
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
             .map_err(|e| e.to_string())?;
         Ok(Store { db: Mutex::new(db) })
@@ -306,10 +308,18 @@ impl Store {
             rusqlite::params![device_id, now, data, flags]);
         if let Err(e) = db.execute(
             "UPDATE devices SET hostname = ?1, platform = ?2, os_name = ?3, agent_version = ?4, \
-             flags = ?5, last_checkin = ?6, last_seen = ?7, last_light = ?8 WHERE id = ?9",
+             flags = ?5, last_checkin = ?6, last_seen = ?7, last_light = ?8, quiet_alerted = 0 \
+             WHERE id = ?9",
             rusqlite::params![hostname, platform, os_name, agent_version, flags, now, now, light, device_id]) {
             eprintln!("checkin device update failed: {e}");
         }
+    }
+
+    /// one ping's worth of memory: this quiet machine has already been
+    /// alerted about, until its next check-in clears it
+    pub fn mark_quiet_alerted(&self, device_id: &str) {
+        let db = self.db.lock().unwrap();
+        let _ = db.execute("UPDATE devices SET quiet_alerted = 1 WHERE id = ?1", [device_id]);
     }
 
     /// raw check-ins live a week, then collapse into one row per device per
@@ -356,13 +366,14 @@ impl Store {
     pub fn list_devices(&self) -> Vec<Device> {
         let db = self.db.lock().unwrap();
         let Ok(mut rows) = db.prepare(
-            "SELECT id, hostname, platform, os_name, agent_version, flags, last_light, last_checkin, group_name \
+            "SELECT id, hostname, platform, os_name, agent_version, flags, last_light, last_checkin, \
+             group_name, quiet_alerted \
              FROM devices ORDER BY (group_name = '') DESC, group_name, last_seen DESC") else { return vec![] };
         let Ok(iter) = rows.query_map([], |r| {
             Ok(Device {
                 id: r.get(0)?, hostname: r.get(1)?, platform: r.get(2)?, os_name: r.get(3)?,
                 agent_version: r.get(4)?, flags: r.get(5)?, light: r.get(6)?,
-                last_checkin: r.get(7)?, group_name: r.get(8)?,
+                last_checkin: r.get(7)?, group_name: r.get(8)?, quiet_alerted: r.get::<_, i64>(9)? != 0,
             })
         }) else { return vec![] };
         iter.flatten().collect()
@@ -439,6 +450,8 @@ pub struct Device {
     pub light: String,
     pub last_checkin: Option<f64>,
     pub group_name: String,
+    /// has the quiet watcher already pinged about this machine's silence
+    pub quiet_alerted: bool,
 }
 
 #[derive(Clone)]
@@ -664,5 +677,20 @@ mod tests {
         assert!(s.delete_channel(s.list_channels()[0].id));
         assert!(s.list_channels().is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_quiet_machine_is_alerted_once_until_it_checks_in_again() {
+        let s = store();
+        let (id, _) = s.register_agent_device(0.0, "mom-laptop", "linux", "Debian", "0.1").unwrap();
+        // two days stale
+        s.add_checkin(&id, r#"{"hostname":"mom-laptop"}"#, "[]", "green", -2.0 * 86400.0);
+        assert!(!s.list_devices()[0].quiet_alerted);
+        // the watcher's one ping's worth of memory
+        s.mark_quiet_alerted(&id);
+        assert!(s.list_devices()[0].quiet_alerted);
+        // a check-in clears it: the next silence pings again
+        s.add_checkin(&id, r#"{"hostname":"mom-laptop"}"#, "[]", "green", 0.0);
+        assert!(!s.list_devices()[0].quiet_alerted);
     }
 }

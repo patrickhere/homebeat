@@ -2,17 +2,123 @@ use serde_json::{json, Value};
 use std::process::Command;
 
 /// which system updates are waiting and when the last one landed. mac asks
-/// apple, windows asks the windows update session itself; linux stays null
-/// until the family box has a distro to prove against. note the cost: both
-/// talks can take 30s+, so per-category scheduling (the daemon's cache) is
-/// what makes this cheap.
+/// apple, windows asks the windows update session itself, linux asks its
+/// package manager. note the cost: both talks can take 30s+, so
+/// per-category scheduling (the daemon's cache) is what makes this cheap.
 pub fn collect() -> Value {
     #[cfg(target_os = "macos")]
     return mac();
     #[cfg(target_os = "windows")]
     return windows();
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    return linux();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     Value::Null
+}
+
+/// whichever package manager this distro ships answers "what is
+/// waiting"; none found is a null, not a guess
+#[cfg(target_os = "linux")]
+fn linux() -> Value {
+    if let Some(pending) = apt_pending() {
+        return json!({ "pending": pending, "last_installed": dpkg_last() });
+    }
+    if let Some(pending) = dnf_pending() {
+        return json!({ "pending": pending, "last_installed": Value::Null });
+    }
+    if let Some(pending) = pacman_pending() {
+        return json!({ "pending": pending, "last_installed": Value::Null });
+    }
+    Value::Null
+}
+
+#[cfg(target_os = "linux")]
+fn apt_pending() -> Option<Vec<String>> {
+    let out = Command::new("apt").args(["list", "--upgradable"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(apt_from(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// testable: "pkg/stable 1.2 all [upgradable from: 1.0]" -> "pkg"
+#[cfg(target_os = "linux")]
+fn apt_from(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = text.lines()
+        .filter(|l| l.contains("[upgradable"))
+        .filter_map(|l| l.split('/').next())
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .take(200)
+        .collect();
+    names.sort();
+    names
+}
+
+/// dnf's quiet check: exit 100 means updates are waiting, and the lines
+/// with a leading package name are the packages
+#[cfg(target_os = "linux")]
+fn dnf_pending() -> Option<Vec<String>> {
+    let out = Command::new("dnf").args(["-q", "check-update"]).output().ok()?;
+    match out.status.code() {
+        Some(0) => Some(Vec::new()),
+        Some(100) => Some(dnf_from(&String::from_utf8_lossy(&out.stdout))),
+        _ => return None,
+    }
+}
+
+/// testable: three-column lines with a non-space lead are packages;
+/// dnf's own status lines are indented or prose
+#[cfg(target_os = "linux")]
+fn dnf_from(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = text.lines()
+        .filter(|l| l.chars().next().is_some_and(|c| !c.is_whitespace())
+             && !l.starts_with("Last metadata expiration"))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(|n| n.to_string())
+        .take(200)
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(target_os = "linux")]
+fn pacman_pending() -> Option<Vec<String>> {
+    let out = Command::new("pacman").args(["-Qu"]).output().ok()?;
+    if !out.status.success() && out.status.code() != Some(1) {
+        return None;
+    }
+    let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout).lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .map(|n| n.to_string())
+        .take(200)
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+/// dpkg's own log answers "when did the last update land" on the debian
+/// family; fedora and arch have no such plain file, so they stay null
+#[cfg(target_os = "linux")]
+fn dpkg_last() -> Value {
+    match std::fs::read_to_string("/var/log/dpkg.log") {
+        Ok(raw) => dpkg_last_from(&raw),
+        Err(_) => Value::Null,
+    }
+}
+
+/// testable: the log is append-only, so the last "status installed" line
+/// is the newest, and its first two fields are date and time
+#[cfg(target_os = "linux")]
+fn dpkg_last_from(raw: &str) -> Value {
+    let last = raw.lines().rev()
+        .find(|l| l.contains(" status installed "))
+        .and_then(|l| l.split_whitespace().next().and_then(|d|
+            l.split_whitespace().nth(1).map(|t| format!("{d}T{t}Z"))));
+    match last {
+        Some(ts) => Value::String(ts.chars().take(40).collect()),
+        None => Value::Null,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -213,5 +319,31 @@ mod tests {
     fn a_missing_history_leaves_the_date_null() {
         let v = parse("No new software available.\n", None);
         assert_eq!(v["last_installed"], Value::Null);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apt_lines_yield_package_names() {
+        let text = "Listing...\ncurl/stable 8.5.0 all [upgradable from: 8.4.0]\n\
+                    git/stable 1:2.43 all [upgradable from: 1:2.42]\nnoise\n";
+        assert_eq!(apt_from(text), vec!["curl".to_string(), "git".to_string()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dnf_lines_yield_packages_and_skip_prose() {
+        let text = "Last metadata expiration check: 1:00:00 ago\n\
+                    curl.x86_64            8.5.0-1  updates\n\
+                    Security update";
+        assert_eq!(dnf_from(text), vec!["curl.x86_64".to_string()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_dpkg_log_dates_the_last_install() {
+        let raw = "2026-11-24 10:00:00 status installed curl:amd64 8.4.0\n\
+                   2026-11-25 12:00:00 configure git:amd64 1.2\n";
+        assert_eq!(dpkg_last_from(raw), "2026-11-24T10:00:00Z");
+        assert_eq!(dpkg_last_from("nothing here"), Value::Null);
     }
 }

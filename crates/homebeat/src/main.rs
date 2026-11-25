@@ -188,8 +188,22 @@ fn daemon() -> ExitCode {
         let spread = interval / 5;
         let wobble = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        std::thread::sleep(std::time::Duration::from_secs(interval + (wobble as u64) % spread.max(1)));
+        // sleep in slices against the wall clock: a laptop that slept
+        // through its slot checks in within a minute of waking, instead
+        // of finishing a countdown the whole world moved past. boot is
+        // covered too - the service starts and the loop checks in at
+        // once, before any slot
+        let wake_at = unix_now() + interval + (wobble as u64) % spread.max(1);
+        while unix_now() < wake_at {
+            let left = wake_at - unix_now();
+            std::thread::sleep(std::time::Duration::from_secs(left.min(60)));
+        }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// look for a signed update, verify it, put it in place. run by hand or by
