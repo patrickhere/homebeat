@@ -4,7 +4,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use base64::Engine;
-use serde_json::json;
+use serde_json::{json, Value};
 
 /// GET / - the one page a family admin needs: every computer and its
 /// light, sorted into admin-chosen groups. it names the family's
@@ -65,8 +65,8 @@ fn row_html(d: &store::Device, now: f64) -> String {
         }
     }
     format!(
-        r#"<tr><td><span class="dot {}"></span> {}</td><td>{}</td><td>{}</td><td>{}</td><td>{} · {}</td><td><ul class="flags">{}</ul></td><td><form method="post" action="/devices/{}/group"><input name="group" value="{}" maxlength="40" placeholder="group"><button>set</button></form></td></tr>"#,
-        esc(&d.light), esc(&if d.hostname.is_empty() { &d.id } else { &d.hostname }),
+        r#"<tr><td><span class="dot {}"></span> <a href="/devices/{}">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{} · {}</td><td><ul class="flags">{}</ul></td><td><form method="post" action="/devices/{}/group"><input name="group" value="{}" maxlength="40" placeholder="group"><button>set</button></form></td></tr>"#,
+        esc(&d.light), esc(&d.id), esc(&if d.hostname.is_empty() { &d.id } else { &d.hostname }),
         esc(&d.platform), esc(&d.os_name), esc(&d.agent_version), live, ago, flag_text,
         esc(&d.id), esc(&d.group_name))
 }
@@ -407,6 +407,210 @@ fn notifications_page(app: &App, flash: &str) -> Response {
         <p><a href="/">back to computers</a></p>"#)).into_response()
 }
 
+/// GET /devices/{id} - one machine's page: the latest report in full, the
+/// heavy snapshots, the daily rollups, and the incident list
+pub async fn device(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let Some(d) = app.store.device(&id) else {
+        return (StatusCode::NOT_FOUND, "no such computer").into_response();
+    };
+    let now = api::now_epoch();
+    let live = match d.last_checkin {
+        None => "new".to_string(),
+        Some(t) if now - t > 7.0 * 86400.0 => "offline".into(),
+        Some(t) if now - t > 24.0 * 3600.0 => "quiet".into(),
+        Some(_) => "online".into(),
+    };
+    let ago = match d.last_checkin {
+        Some(t) => age(now - t),
+        None => "never".into(),
+    };
+    let report = app.store.latest_checkin(&id)
+        .and_then(|(ts, data, _)| serde_json::from_str::<serde_json::Value>(&data).ok().map(|v| (ts, v)));
+    let snapshots: std::collections::HashMap<String, String> = app.store.snapshots(&id)
+        .into_iter().map(|(kind, data, _)| (kind, data)).collect();
+    let apps: Option<Vec<Value>> = snapshots.get("apps")
+        .and_then(|s| serde_json::from_str(s).ok());
+    let startup: Option<Vec<Value>> = snapshots.get("startup")
+        .and_then(|s| serde_json::from_str(s).ok());
+    let mut body = format!(
+        r#"<p><span class="dot {}"></span>{} · {} · {} · last check-in {} · <a href="/">all computers</a></p>"#,
+        esc(&d.light), esc(&if d.hostname.is_empty() { &d.id } else { &d.hostname }),
+        esc(&d.platform), live, ago);
+    // the incident list first: it is why the page gets opened
+    let flagged = app.store.flagged_recent(&id, 12);
+    if !flagged.is_empty() {
+        let mut rows = String::new();
+        for (ts, flags) in flagged {
+            let texts: Vec<String> = serde_json::from_str::<Value>(&flags).ok()
+                .and_then(|v| v.as_array().cloned()).unwrap_or_default()
+                .into_iter().filter_map(|f| f.get("text").and_then(Value::as_str).map(String::from))
+                .collect();
+            rows.push_str(&format!("<tr><td>{}</td><td>{}</td></tr>",
+                esc(&age(now - ts)), esc(&texts.join("; "))));
+        }
+        body.push_str(&format!(
+            "<h2>recent flags</h2><table><tbody>{rows}</tbody></table>"));
+    }
+    // the daily rollups: one line per day the machine has reported
+    let daily = app.store.daily_rollups(&id);
+    if !daily.is_empty() {
+        let mut rows = String::new();
+        for (day, count, worst) in daily.iter().take(90) {
+            let date = iso_day(*day);
+            rows.push_str(&format!(
+                r#"<tr><td>{}</td><td>{}</td><td><span class="dot {}"></span>{}</td></tr>"#,
+                esc(&date), count, esc(worst), esc(worst)));
+        }
+        body.push_str(&format!(
+            "<h2>daily check-ins</h2><table><thead><tr><th>day</th><th>check-ins</th><th>worst light</th></tr></thead><tbody>{rows}</tbody></table>"));
+    }
+    if let Some((_, v)) = &report {
+        body.push_str("<h2>the latest report</h2>");
+        body.push_str(&section(&v, "os", "the system", &[
+            ("platform", "platform"), ("name", "os"), ("version", "version"),
+            ("build", "build"), ("arch", "arch"), ("pending_reboot", "waiting for a restart"),
+            ("last_boot", "last boot")]));
+        body.push_str(&section(&v, "hardware", "the computer", &[
+            ("manufacturer", "made by"), ("model", "model"), ("serial", "serial"),
+            ("cpu", "processor"), ("cpu_cores", "cores"), ("memory_gb", "memory (gb)")]));
+        body.push_str(&section(&v, "agent", "the check-in program", &[
+            ("version", "version"), ("last_update", "last updated itself"),
+            ("enrolled_at", "joined")]));
+        body.push_str(&section(&v, "battery", "battery", &[
+            ("present", "present"), ("health_pct", "health (%)"), ("cycle_count", "cycles"),
+            ("condition", "condition")]));
+        body.push_str(&section(&v, "backup", "backups", &[
+            ("kind", "kind"), ("last", "last backup")]));
+        body.push_str(&updates_html(v));
+        body.push_str(&section(&v, "security", "security", &[
+            ("firewall_on", "firewall"), ("disk_encryption", "disk encryption"),
+            ("gatekeeper", "gatekeeper"), ("sip", "sip"), ("av_name", "antivirus"),
+            ("av_enabled", "antivirus on"), ("xprotect_version", "xprotect")]));
+        body.push_str(&disks_html(v));
+        body.push_str(&network_html(v));
+    }
+    if let Some(apps) = &apps {
+        let total = apps.len();
+        let names: Vec<String> = apps.iter().take(100)
+            .filter_map(|a| a.get("name").and_then(Value::as_str).map(String::from)).collect();
+        let extra = total.saturating_sub(100);
+        let suffix = if extra > 0 { format!("<li>and {extra} more</li>") } else { String::new() };
+        let list = names.iter().map(|n| format!("<li>{}</li>", esc(n))).collect::<String>();
+        body.push_str(&format!(
+            "<h2>installed apps ({total})</h2><ul class=\"cols\">{list}{suffix}</ul>"));
+    }
+    if let Some(items) = &startup {
+        let list = items.iter()
+            .filter_map(|i| i.get("name").and_then(Value::as_str).map(|n| {
+                let loc = i.get("location").and_then(Value::as_str).unwrap_or("");
+                format!("<li>{} <span class=\"loc\">{}</span></li>", esc(n), esc(loc))
+            })).collect::<String>();
+        body.push_str(&format!(
+            "<h2>starts on its own ({})</h2><ul class=\"cols\">{list}</ul>", items.len()));
+    }
+    page(&d.hostname, &body).into_response()
+}
+
+/// one small facts table out of the latest report
+fn section(v: &Value, key: &str, title: &str, fields: &[(&str, &str)]) -> String {
+    let Some(block) = v.get(key) else { return String::new() };
+    if !block.is_object() {
+        return String::new();
+    }
+    let mut rows = String::new();
+    for (k, label) in fields {
+        if let Some(val) = block.get(*k) {
+            let text = match val {
+                Value::Null => continue,
+                Value::Bool(b) => if *b { "yes".into() } else { "no".into() },
+                Value::Number(n) => n.to_string(),
+                Value::String(s) => s.chars().take(80).collect(),
+                _ => continue,
+            };
+            if text.is_empty() {
+                continue;
+            }
+            rows.push_str(&format!("<tr><th>{}</th><td>{}</td></tr>", label, esc(&text)));
+        }
+    }
+    if rows.is_empty() { String::new() } else {
+        format!("<h3>{title}</h3><table><tbody>{rows}</tbody></table>")
+    }
+}
+
+fn updates_html(v: &Value) -> String {
+    let Some(u) = v.get("updates") else { return String::new() };
+    let pending = u.get("pending").and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let last = u.get("last_installed").and_then(Value::as_str).unwrap_or("");
+    if pending.is_empty() && last.is_empty() {
+        return String::new();
+    }
+    let mut rows = String::new();
+    if !last.is_empty() {
+        rows.push_str(&format!("<tr><th>last installed</th><td>{}</td></tr>", esc(last)));
+    }
+    if !pending.is_empty() {
+        let shown: Vec<&str> = pending.iter().take(15).map(|s| *s).collect();
+        let extra = pending.len().min(15);
+        let more = if pending.len() > extra { format!(" and {} more", pending.len() - extra) } else { String::new() };
+        rows.push_str(&format!("<tr><th>waiting ({})</th><td>{}{more}</td></tr>",
+            pending.len(), esc(&shown.join(", "))));
+    }
+    format!("<h3>updates</h3><table><tbody>{rows}</tbody></table>")
+}
+
+fn disks_html(v: &Value) -> String {
+    let Some(disks) = v.get("disks").and_then(Value::as_array) else { return String::new() };
+    if disks.is_empty() { return String::new() }
+    let mut rows = String::new();
+    for d in disks {
+        let pct = match (d.get("size_gb").and_then(Value::as_f64),
+                         d.get("free_gb").and_then(Value::as_f64)) {
+            (Some(size), Some(free)) if size > 0.0 => format!("{:.0}% used", 100.0 * (size - free) / size),
+            _ => String::new(),
+        };
+        let health = d.get("health").and_then(Value::as_str).unwrap_or("");
+        rows.push_str(&format!("<tr><th>{}</th><td>{} · {}</td></tr>",
+            esc(d.get("name").and_then(Value::as_str).unwrap_or("disk")), esc(&pct), esc(health)));
+    }
+    format!("<h3>disks</h3><table><tbody>{rows}</tbody></table>")
+}
+
+fn network_html(v: &Value) -> String {
+    let Some(ifaces) = v.get("network").and_then(Value::as_array) else { return String::new() };
+    if ifaces.is_empty() { return String::new() }
+    let mut rows = String::new();
+    for i in ifaces {
+        let name = i.get("name").and_then(Value::as_str).unwrap_or("");
+        let up = i.get("up") == Some(&Value::Bool(true));
+        let addrs: Vec<&str> = i.get("addresses").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(Value::as_str).collect();
+        rows.push_str(&format!("<tr><th>{}</th><td>{} · {}</td></tr>",
+            esc(name), if up { "up" } else { "not connected" }, esc(&addrs.join(", "))));
+    }
+    format!("<h3>network</h3><table><tbody>{rows}</tbody></table>")
+}
+
+/// an epoch day back to its date, without a date crate
+fn iso_day(day: i64) -> String {
+    let days = day + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 fn age(secs: f64) -> String {
     let s = secs.max(0.0) as i64;
     if s < 60 { format!("{s}s") }
@@ -436,6 +640,9 @@ form {{ display: inline; }} button {{ cursor: pointer; }}
 .fresh {{ background: #eef7ee; border: 1px solid #cde5cd; padding: .75rem 1rem; border-radius: 6px; }}
 code {{ font-size: .9em; word-break: break-all; }}
 a {{ color: #0a6b2d; }}
+ul.cols {{ columns: 3; margin: .5rem 0; padding-left: 1.2rem; font-size: .9em; }}
+ul.cols li {{ break-inside: avoid; }}
+.loc {{ color: #999; font-size: .85em; }}
 </style></head><body><h1>homebeat</h1>{body}</body></html>"#))
 }
 
@@ -684,5 +891,54 @@ mod tests {
             &[("authorization", AUTH)])).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         assert!(text(r).await.contains("already gone"));
+    }
+
+    #[tokio::test]
+    async fn the_device_page_shows_the_report_the_history_and_the_apps() {
+        let (store, _, _) = app_with(None);
+        let router = Router::new()
+            .route("/", get(index))
+            .route("/devices/{id}", get(device))
+            .route("/devices/{id}/group", post(set_device_group))
+            .with_state(App {
+                store: store.clone(),
+                rl: std::sync::Arc::new(RateLimits::default()),
+                admin_password: "test".into(),
+                ntfy_url: None,
+                auth: std::sync::Arc::new(crate::auth::Auth::new(None)),
+                trust_proxy: false,
+            });
+        let (id, _) = store.register_agent_device(0.0, "mom-laptop", "mac", "macOS 15", "0.1").unwrap();
+        let body = r#"{"schema":1,"hostname":"mom-laptop","os":{"platform":"mac","name":"macOS","version":"15"},
+            "hardware":{"manufacturer":"Apple","model":"MacBook Air","memory_gb":8.0},
+            "updates":{"pending":["Safari 18"],"last_installed":null}}"#;
+        store.add_checkin(&id, body, r#"[{"level":"amber","text":"no backup set up"}]"#, "amber", 100.0);
+        store.set_snapshot(&id, "apps", r#"[{"name":"Safari","version":"18.0"}]"#, 100.0);
+        store.set_snapshot(&id, "startup", r#"[{"name":"com.example.agent","location":"login item"}]"#, 100.0);
+        // gated like every admin page
+        let r = router.clone().oneshot(bare("GET", &format!("/devices/{id}"), &[])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // unknown id is a 404, not an error page
+        let r = router.clone().oneshot(bare("GET", "/devices/nope",
+            &[("authorization", AUTH)])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // the real page
+        let page = text(router.clone().oneshot(bare("GET", &format!("/devices/{id}"),
+            &[("authorization", AUTH)])).await.unwrap()).await;
+        for needle in ["mom-laptop", "the latest report", "no backup set up",
+                       "MacBook Air", "Safari 18", "installed apps (1)",
+                       "starts on its own (1)", "com.example.agent"] {
+            assert!(page.contains(needle), "page is missing {needle:?}");
+        }
+        // the index row links to it
+        let index = text(router.clone().oneshot(req("GET", "/", true, "")).await.unwrap()).await;
+        assert!(index.contains(&format!(r#"href="/devices/{id}""#)));
+    }
+
+    #[test]
+    fn epoch_days_render_as_dates() {
+        assert_eq!(iso_day(0), "1970-01-01");
+        // 2026-11-25
+        assert_eq!(iso_day(20_782), "2026-11-25");
     }
 }

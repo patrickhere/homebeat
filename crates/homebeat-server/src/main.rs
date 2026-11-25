@@ -112,6 +112,7 @@ fn main() {
         .route("/logout", get(web::logout))
         .route("/tokens", get(web::tokens).post(web::mint_token))
         .route("/tokens/{hash}/revoke", post(web::revoke_token))
+        .route("/devices/{id}", get(web::device))
         .route("/devices/{id}/group", post(web::set_device_group))
         .route("/devices/resume", post(web::resume_new_devices))
         .route("/devices/cap", post(web::set_new_devices_cap))

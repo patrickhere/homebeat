@@ -379,6 +379,52 @@ impl Store {
         iter.flatten().collect()
     }
 
+    /// one device, the same shape the list reads
+    pub fn device(&self, id: &str) -> Option<Device> {
+        let db = self.db.lock().unwrap();
+        db.query_row(
+            "SELECT id, hostname, platform, os_name, agent_version, flags, last_light, last_checkin, \
+             group_name, quiet_alerted FROM devices WHERE id = ?1", [id], |r| {
+            Ok(Device {
+                id: r.get(0)?, hostname: r.get(1)?, platform: r.get(2)?, os_name: r.get(3)?,
+                agent_version: r.get(4)?, flags: r.get(5)?, light: r.get(6)?,
+                last_checkin: r.get(7)?, group_name: r.get(8)?, quiet_alerted: r.get::<_, i64>(9)? != 0,
+            })
+        }).ok()
+    }
+
+    /// the newest check-in raw, for the device page
+    pub fn latest_checkin(&self, device_id: &str) -> Option<(f64, String, String)> {
+        let db = self.db.lock().unwrap();
+        db.query_row(
+            "SELECT ts, data, flags FROM checkins WHERE device_id = ?1 ORDER BY ts DESC LIMIT 1",
+            [device_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()
+    }
+
+    /// flagged check-ins, newest first: the machine's incident list
+    pub fn flagged_recent(&self, device_id: &str, limit: i64) -> Vec<(f64, String)> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut rows) = db.prepare(
+            "SELECT ts, flags FROM checkins WHERE device_id = ?1 AND flags != '[]' \
+             ORDER BY ts DESC LIMIT ?2") else { return vec![] };
+        let Ok(iter) = rows.query_map(rusqlite::params![device_id, limit], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        }) else { return vec![] };
+        iter.flatten().collect()
+    }
+
+    /// the 90-day rollups prune keeps, newest day first
+    pub fn daily_rollups(&self, device_id: &str) -> Vec<(i64, i64, String)> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut rows) = db.prepare(
+            "SELECT day, count, worst FROM checkin_daily WHERE device_id = ?1 ORDER BY day DESC") else { return vec![] };
+        let Ok(iter) = rows.query_map([device_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        }) else { return vec![] };
+        iter.flatten().collect()
+    }
+
     /// where state-change pings go. one row per target, so a family can
     /// have a phone each; kind + a small config json, see notify.rs
     pub fn add_channel(&self, now: f64, kind: &str, note: &str, config: &str) -> Result<i64, String> {
