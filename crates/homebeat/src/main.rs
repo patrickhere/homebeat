@@ -220,6 +220,18 @@ fn install() -> ExitCode {
         #[cfg(not(windows))]
         return fail("install needs root. run: sudo homebeat install".into());
     }
+    // an installed agent without an identity just fails on every check-in:
+    // refuse before anything is copied, the same way enroll refuses before
+    // it spends its token
+    let dir = match homebeat_core::state_dir() {
+        Ok(dir) => dir,
+        Err(e) => return fail(e),
+    };
+    if homebeat_core::identity::Identity::load(&dir).is_err() {
+        eprintln!("this machine is not enrolled yet, so there is nothing to install. \
+                   run: sudo homebeat enroll <server-url> <token>");
+        return ExitCode::from(2);
+    }
     let exe = match env::current_exe() {
         Ok(e) => e,
         Err(e) => return fail(format!("could not find my own binary: {e}")),
