@@ -97,12 +97,15 @@ $bl = $null
 try { $bl = (New-Object -ComObject Shell.Application).NameSpace("$($env:SystemDrive)\").Self.ExtendedProperty('System.Volume.BitLockerProtection') } catch { }
 $sb = $null
 try { $sb = [int](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction SilentlyContinue).UEFISecureBootEnabled } catch { }
+$tpm = $null
+try { $tpm = (tpmtool getdeviceinformation | Out-String) } catch { }
 [ordered]@{
     avs = $avs
     defender = if ($mp) { @{ enabled = [bool]$mp.AntivirusEnabled; realtime = [bool]$mp.RealTimeProtectionEnabled; sig_days = [math]::Round(((Get-Date) - $mp.AntivirusSignatureLastUpdated).TotalDays, 1) } } else { $null }
     firewall = $fw
     bitlocker = $bl
     secure_boot = $sb
+    tpm = $tpm
 } | ConvertTo-Json -Compress -Depth 4
 "#;
     let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output();
@@ -170,6 +173,13 @@ fn parse(data: &Value) -> Value {
         Some(0) => Some("not available"),
         _ => None,
     };
+    // tpmtool's report: "TPM Present: True/False" and "TPM Version: 2.0"
+    let tpm = match data["tpm"].as_str() {
+        Some(t) if t.contains("TPM Present: False") => Some("none".to_string()),
+        Some(t) => t.lines().find_map(|l| l.trim().strip_prefix("TPM Version:"))
+            .map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+        None => None,
+    };
     json!({
         "av_name": names.join(", "),
         "av_enabled": enabled,
@@ -179,7 +189,7 @@ fn parse(data: &Value) -> Value {
         "gatekeeper": Value::Null,
         "sip": Value::Null,
         "xprotect_version": Value::Null,
-        "tpm_version": Value::Null,
+        "tpm_version": tpm,
         "secure_boot": data["secure_boot"].as_i64().map(|v| v == 1),
     })
 }
@@ -198,6 +208,7 @@ mod windows_tests {
             "firewall": [{"profile": "Domain", "enabled": true}, {"profile": "Public", "enabled": true}],
             "bitlocker": 6,
             "secure_boot": 1,
+            "tpm": "TPM Present: True\r\nTPM Version: 2.0\r\n",
         });
         let v = parse(&data);
         assert_eq!(v["av_name"], "Windows Defender");
@@ -206,6 +217,7 @@ mod windows_tests {
         assert_eq!(v["firewall_on"], true);
         assert_eq!(v["disk_encryption"], "on");
         assert_eq!(v["secure_boot"], true);
+        assert_eq!(v["tpm_version"], "2.0");
     }
 
     #[test]

@@ -80,7 +80,27 @@ fn run(cmd: &str) -> Option<String> {
 }
 
 fn hostname() -> Value {
-    run("hostname").map(Value::String).unwrap_or(Value::Null)
+    // arch and friends ship no `hostname` binary; uname -n is everywhere
+    // posix, and /proc is the no-tools floor on linux
+    let candidates = vec![
+        run("hostname"),
+        run_arg("uname", "-n"),
+        #[cfg(target_os = "linux")]
+        std::fs::read_to_string("/proc/sys/kernel/hostname").ok()
+            .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+    ];
+    if let Some(n) = candidates.into_iter().flatten().next() {
+        Value::String(n)
+    } else {
+        Value::Null
+    }
+}
+
+fn run_arg(cmd: &str, arg: &str) -> Option<String> {
+    Command::new(cmd).arg(arg).output().ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(target_os = "macos")]
@@ -115,15 +135,22 @@ fn os() -> Value {
     let mut name = None;
     let mut version = None;
     if let Ok(raw) = std::fs::read_to_string("/etc/os-release") {
+        let mut build_id = None;
         for line in raw.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let v = v.trim_matches('"');
                 match k {
                     "NAME" => name = Some(v.to_string()),
                     "VERSION_ID" => version = Some(v.to_string()),
+                    // arch has no VERSION_ID; its answer to "which version"
+                    // is honestly "rolling"
+                    "BUILD_ID" => build_id = Some(v.to_string()),
                     _ => {}
                 }
             }
+        }
+        if version.is_none() {
+            version = build_id;
         }
     }
     let build = Command::new("uname").arg("-r").output().ok()
@@ -139,12 +166,54 @@ fn os() -> Value {
     })
 }
 
-/// windows ships none of the posix tools the other collectors lean on, and no
-/// windows box is in the fleet yet. it still reports an honest os block so the
-/// server can name it; uptime and disks stay null until that collector lands.
+/// windows ships none of the posix tools the other collectors lean on.
+/// one CIM visit answers the real os block: product name, display
+/// version, build with its update revision, and the last boot.
 #[cfg(target_os = "windows")]
 fn os() -> Value {
-    // `ver` prints "Microsoft Windows [Version 10.0.26100.2605]"
+    let script = r#"
+$os = Get-CimInstance Win32_OperatingSystem
+$cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+$build = $null
+if ($cv -and $cv.CurrentBuild) {
+    $build = [string]$cv.CurrentBuild
+    if ($cv.UBR) { $build = "$build.$($cv.UBR)" }
+}
+[ordered]@{
+    name = [string]$os.Caption
+    version = if ($cv) { [string]$cv.DisplayVersion } else { $null }
+    build = $build
+    arch = $env:PROCESSOR_ARCHITECTURE
+    last_boot = if ($os.LastBootUpTime) { $os.LastBootUpTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $null }
+} | ConvertTo-Json -Compress
+"#;
+    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output();
+    let data: Value = match out {
+        Ok(o) if o.status.success() => match serde_json::from_slice(&o.stdout) {
+            Ok(v) => v,
+            Err(_) => return os_fallback(),
+        },
+        _ => return os_fallback(),
+    };
+    let mut name = data["name"].as_str().unwrap_or("Windows").to_string();
+    // "Microsoft Windows 11 Pro" -> "Windows 11 Pro"
+    if let Some(stripped) = name.strip_prefix("Microsoft ") {
+        name = stripped.to_string();
+    }
+    json!({
+        "platform": "windows",
+        "name": name.chars().take(120).collect::<String>(),
+        "version": data["version"].as_str(),
+        "build": data["build"].as_str(),
+        "arch": data["arch"].as_str().unwrap_or(std::env::consts::ARCH),
+        "last_boot": data["last_boot"].as_str(),
+    })
+}
+
+/// the no-powershell floor: `ver` still names the build, so an os block
+/// beats a null one
+#[cfg(target_os = "windows")]
+fn os_fallback() -> Value {
     let version = Command::new("cmd").args(["/C", "ver"]).output().ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -153,9 +222,9 @@ fn os() -> Value {
         "platform": "windows",
         "name": "Windows",
         "version": version,
-        "build": null,
+        "build": Value::Null,
         "arch": std::env::consts::ARCH,
-        "last_boot": null,
+        "last_boot": Value::Null,
     })
 }
 
@@ -292,6 +361,11 @@ fn disks() -> Value {
     for line in out.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 6 || !cols[5].starts_with('/') {
+            continue;
+        }
+        // pseudo filesystems (tmpfs on /dev/shm, /run, /sys) can be huge
+        // on ram-rich boxes: they are memory, not "the computer's disks"
+        if ["/dev/", "/run/", "/sys/", "/proc/"].iter().any(|p| cols[5].starts_with(p)) {
             continue;
         }
         let (size, free) = (cols[1].parse::<f64>().ok(), cols[3].parse::<f64>().ok());
