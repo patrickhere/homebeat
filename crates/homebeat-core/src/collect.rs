@@ -309,7 +309,7 @@ fn last_boot() -> Value {
 
 /// real mounts only, in gb. the checkup script proved both sources out:
 /// system_profiler on mac (physical volumes + smart, no df noise),
-/// df -k -P on linux with a 1gb floor that drops tmpfs and friends.
+/// /proc/mounts on linux (real filesystem types, one row per device).
 #[cfg(target_os = "macos")]
 fn disks() -> Value {
     let out = match Command::new("system_profiler").args(["SPStorageDataType", "-json"]).output() {
@@ -353,6 +353,18 @@ fn disks() -> Value {
 
 #[cfg(target_os = "linux")]
 fn disks() -> Value {
+    // /proc/mounts knows the filesystem type and the device, so it picks
+    // real disks properly: no devtmpfs, no tmpfs, and btrfs subvolumes
+    // (/home, /var on fedora) collapse into their one underlying device.
+    // df then sizes only what survived.
+    let mounts = match std::fs::read_to_string("/proc/mounts") {
+        Ok(m) => m,
+        Err(_) => return Value::Null,
+    };
+    let selected = real_mounts(&mounts);
+    if selected.is_empty() {
+        return Value::Null;
+    }
     let out = match Command::new("df").args(["-k", "-P"]).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
         _ => return Value::Null,
@@ -360,23 +372,15 @@ fn disks() -> Value {
     let mut rows = Vec::new();
     for line in out.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 6 || !cols[5].starts_with('/') {
+        if cols.len() < 6 {
             continue;
         }
-        // pseudo filesystems (tmpfs on /dev/shm, /run, /sys) can be huge
-        // on ram-rich boxes: they are memory, not "the computer's disks"
-        if ["/dev/", "/run/", "/sys/", "/proc/"].iter().any(|p| cols[5].starts_with(p)) {
-            continue;
-        }
+        let Some((_, fstype)) = selected.iter().find(|(m, _)| *m == cols[5]) else { continue };
         let (size, free) = (cols[1].parse::<f64>().ok(), cols[3].parse::<f64>().ok());
         if let (Some(size), Some(free)) = (size, free) {
-            // pseudo filesystems (tmpfs, devfs, efi partitions) are tiny: skip them
-            if size < 1_048_576.0 {
-                continue;
-            }
             rows.push(json!({
                 "name": cols[5],
-                "kind": null,
+                "kind": fstype,
                 "size_gb": size / 1_048_576.0,
                 "free_gb": free / 1_048_576.0,
                 "health": null,
@@ -384,6 +388,34 @@ fn disks() -> Value {
         }
     }
     if rows.is_empty() { Value::Null } else { Value::Array(rows) }
+}
+
+/// testable: /proc/mounts lines "device mount fstype options". only real
+/// filesystems count, and one device reports once (first mount wins, so
+/// / beats its own subvolumes).
+#[cfg(target_os = "linux")]
+fn real_mounts(mounts: &str) -> Vec<(String, &str)> {
+    const REAL: [&str; 10] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs", "ntfs", "ntfs3", "exfat"];
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for line in mounts.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let (device, mount, fstype) = (cols[0], cols[1], cols[2]);
+        if !REAL.contains(&fstype) || !mount.starts_with('/') {
+            continue;
+        }
+        // btrfs lists every subvolume with the same device: one row
+        let key = device.to_string();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push((mount.to_string(), fstype));
+    }
+    out
 }
 
 fn now_epoch() -> u64 {
@@ -469,5 +501,34 @@ mod tests {
         if cfg!(any(target_os = "macos", target_os = "linux")) {
             assert!(body["account"].is_object());
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_mount_tests {
+    use super::*;
+
+    #[test]
+    fn pseudo_mounts_and_subvolumes_sort_themselves_out() {
+        // round-2 shapes: debian's devtmpfs /dev and tmpfs /tmp, fedora's
+        // btrfs subvolumes of the one real device
+        let mounts = "/dev/sda1 / ext4 rw,relatime 0 0\n\
+                      devtmpfs /dev devtmpfs rw 0 0\n\
+                      tmpfs /tmp tmpfs rw 0 0\n\
+                      /dev/sda2 /home btrfs rw,subvol=/home 0 0\n\
+                      /dev/sda2 /var btrfs rw,subvol=/var 0 0\n\
+                      proc /proc proc rw 0 0\n\
+                      /dev/sdb1 /mnt/backup ext4 rw 0 0\n";
+        let m = real_mounts(mounts);
+        let names: Vec<&str> = m.iter().map(|(x, _)| x.as_str()).collect();
+        assert_eq!(names, vec!["/", "/mnt/backup"]); // one ext4 root, one btrfs device
+        assert_eq!(m[0].1, "ext4");
+    }
+
+    #[test]
+    fn a_headless_root_only_box_reports_its_root() {
+        let m = real_mounts("/dev/vda1 / ext4 rw 0 0\n");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].0, "/");
     }
 }

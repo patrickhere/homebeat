@@ -60,15 +60,31 @@ fn parse(fde: &str, firewall: &str, gatekeeper: &str, sip: &str, xprotect: &str)
 
 #[cfg(target_os = "linux")]
 fn linux() -> Value {
-    // ufw exists on most family-friendly distros; its absence is a null, not a "no"
-    let ufw = Command::new("ufw").arg("status").output().ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
-    let firewall_on = match ufw.as_deref() {
-        Some(s) if s.contains("Status: active") => Value::Bool(true),
-        Some(s) if s.contains("Status: inactive") => Value::Bool(false),
-        _ => Value::Null,
+    // ufw covers the debian/ubuntu world, firewalld the fedora/rhel one;
+    // whichever exists answers, and a box with neither reports null,
+    // which is honest - not "no firewall"
+    let says = |cmd: &str, on: &str, off: &str| -> Option<bool> {
+        let out = Command::new(cmd).arg("status").output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+        match out.as_deref() {
+            Some(s) if s.contains(on) => Some(true),
+            Some(s) if s.contains(off) => Some(false),
+            _ => None,
+        }
     };
+    let ufw = says("ufw", "Status: active", "Status: inactive");
+    let firewalld = {
+        let out = Command::new("firewall-cmd").arg("--state").output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        match out.as_deref() {
+            Some("running") => Some(true),
+            Some("not running") => Some(false),
+            _ => None,
+        }
+    };
+    let firewall_on = ufw.or(firewalld);
     json!({
         "av_name": Value::Null,
         "av_enabled": Value::Null,
@@ -94,7 +110,17 @@ $avs = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusPro
 $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
 $fw = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue) | ForEach-Object { @{ profile = [string]$_.Name; enabled = [bool]$_.Enabled } }
 $bl = $null
-try { $bl = (New-Object -ComObject Shell.Application).NameSpace("$($env:SystemDrive)\").Self.ExtendedProperty('System.Volume.BitLockerProtection') } catch { }
+# Get-BitLockerVolume is the real answer and works from SYSTEM; the shell
+# property below needs a user session but asks nothing of the admin token
+try {
+    $v = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction SilentlyContinue
+    if ($v) {
+        if ($v.ProtectionStatus -eq 1) { $bl = 6 } elseif ($v.ProtectionStatus -eq 0) { $bl = 2 }
+    }
+} catch { }
+if ($null -eq $bl) {
+    try { $bl = (New-Object -ComObject Shell.Application).NameSpace("$($env:SystemDrive)\").Self.ExtendedProperty('System.Volume.BitLockerProtection') } catch { }
+}
 $sb = $null
 try { $sb = [int](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction SilentlyContinue).UEFISecureBootEnabled } catch { }
 $tpm = $null
@@ -173,11 +199,14 @@ fn parse(data: &Value) -> Value {
         Some(0) => Some("not available"),
         _ => None,
     };
-    // tpmtool's report: "TPM Present: True/False" and "TPM Version: 2.0"
+    // tpmtool's report: every line is dash-prefixed table dressing, so
+    // "-TPM Present: True/False" and "-TPM Version: 2.0"
     let tpm = match data["tpm"].as_str() {
         Some(t) if t.contains("TPM Present: False") => Some("none".to_string()),
-        Some(t) => t.lines().find_map(|l| l.trim().strip_prefix("TPM Version:"))
-            .map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+        Some(t) => t.lines().find_map(|l| {
+                let l = l.trim().trim_start_matches('-').trim();
+                l.strip_prefix("TPM Version:").map(|v| v.trim().to_string())
+            }).filter(|v| !v.is_empty()),
         None => None,
     };
     json!({
@@ -208,7 +237,7 @@ mod windows_tests {
             "firewall": [{"profile": "Domain", "enabled": true}, {"profile": "Public", "enabled": true}],
             "bitlocker": 6,
             "secure_boot": 1,
-            "tpm": "TPM Present: True\r\nTPM Version: 2.0\r\n",
+            "tpm": "TPM Present: True\r\n-TPM Version: 2.0\r\n",
         });
         let v = parse(&data);
         assert_eq!(v["av_name"], "Windows Defender");

@@ -14,18 +14,27 @@ pub fn collect() -> Value {
     }
     #[cfg(target_os = "windows")]
     {
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        let groups = capture(|| Command::new("whoami").args(["/groups", "/fo", "csv"]).output());
-        // the administrators sid in the group list: a uac-filtered token
-        // still lists it, exactly like the one-shot script proved
-        let is_admin = groups.contains("S-1-5-32-544");
+        // the daemon runs as SYSTEM, whose USERNAME is the machine account
+        // (HB-WIN11$): the person is whoever holds the console session,
+        // which `quser` names. nobody logged in means no account, not the
+        // machine's name.
+        let user = quser_user(&capture(|| Command::new("quser").output())).unwrap_or_default();
+        // the administrators group lists its members by name, readable
+        // from SYSTEM; a uac-filtered token still counts, like the sid
+        // check the one-shot script proved
+        let admins = capture(|| Command::new("net").args(["localgroup", "administrators"]).output());
+        let is_admin = !user.is_empty()
+            && admins.lines().any(|l| l.trim().eq_ignore_ascii_case(&user));
         parse(&user, &if is_admin { "admin".into() } else { String::new() })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     Value::Null
 }
 
-/// the person sitting at the machine, or none if nobody is logged in
+/// the person sitting at the machine, or none if nobody is logged in.
+/// wayland sessions never write wtmp, so `who` alone misses a logged-in
+/// desktop - loginctl's seat sessions are the source of truth on systemd
+/// boxes, with `who` kept for the rest.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn console_user() -> Option<String> {
     #[cfg(target_os = "macos")]
@@ -35,14 +44,48 @@ fn console_user() -> Option<String> {
     }
     #[cfg(target_os = "linux")]
     {
+        if let Some(user) = seat_user(&capture(|| Command::new("loginctl")
+                .args(["list-sessions", "--no-legend", "--no-pager"]).output())) {
+            return Some(user);
+        }
         let who = capture(|| Command::new("who").output());
         console_from_who(&who)
     }
 }
 
+/// testable: `loginctl list-sessions --no-legend` prints
+/// "SESSION UID USER SEAT TTY" per line; a seat means a human at the
+/// machine (seat0 is the physical console). display managers hold the
+/// seat while showing the login screen - they are not the answer.
+#[cfg(target_os = "linux")]
+fn seat_user(list: &str) -> Option<String> {
+    for line in list.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // SESSION UID USER SEAT TTY: the seat column must be a real seat
+        if cols.len() >= 4 && cols[3] != "-" && !cols[2].is_empty() && cols[2] != "root"
+            && !matches!(cols[2], "gdm" | "sddm" | "lightdm" | "greetd") {
+            return Some(cols[2].to_string());
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "macos")]
 fn valid_name(name: String) -> Option<String> {
     if name.is_empty() || name == "root" { None } else { Some(name) }
+}
+
+/// testable: `quser` prints a header then "USERNAME SESSIONNAME ID STATE..."
+/// per line. the machine account ends in $ and is not a person.
+#[cfg(target_os = "windows")]
+fn quser_user(quser: &str) -> Option<String> {
+    for line in quser.lines().skip(1) {
+        let name = line.split_whitespace().next().unwrap_or("");
+        if !name.is_empty() && !name.ends_with('$') {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 /// testable: the `who` lines a linux box prints. the graphical session is
@@ -117,9 +160,39 @@ mod tests {
     }
 }
 
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn quser_names_the_console_person_not_the_machine() {
+        let q = "USERNAME SESSIONNAME ID STATE IDLE TIME LOGON TIME\n\
+                 tester console 2 Active 1:00 11/25/2026 8:00 AM\n";
+        assert_eq!(quser_user(q), Some("tester".into()));
+        assert_eq!(quser_user("USERNAME SESSIONNAME ID STATE\n"), None);
+        assert_eq!(quser_user(""), None);
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
+
+    #[test]
+    fn a_seat_session_is_the_console_user() {
+        // real shape from the round-2 boxes: tester auto-logged-in on seat0
+        let list = "2 1000 tester seat0 tty2\n1 42 gdm seat0 -\n";
+        assert_eq!(seat_user(list), Some("tester".into()));
+    }
+
+    #[test]
+    fn greeter_and_headless_rows_do_not_count() {
+        // gdm's own greeter session holds the seat but is not a person
+        let list = "1 42 gdm seat0 -\n";
+        assert_eq!(seat_user(list), None);
+        // no seat column at all: ssh-only box
+        assert_eq!(seat_user("3 1000 tester - ssh"), None);
+    }
 
     #[test]
     fn the_graphical_session_user_wins() {
