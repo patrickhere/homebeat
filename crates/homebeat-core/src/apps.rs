@@ -208,7 +208,8 @@ mod tests {
         let names: Vec<&str> = v.as_array().unwrap().iter()
             .map(|a| a["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["alpha", "empty", "zebra"]);
-        assert_eq!(v[2]["version"], Value::Null);
+        // sorted: "empty" is the middle row, and it is the one with no version
+        assert_eq!(v[1]["version"], Value::Null);
     }
 
     #[cfg(target_os = "macos")]

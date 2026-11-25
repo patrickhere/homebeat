@@ -136,10 +136,16 @@ if ($a) { ConvertTo-Json -Compress -InputObject $a } else { '[]' }
         }
         let status = e.get("Status").and_then(Value::as_str).unwrap_or_default();
         let desc = e.get("InterfaceDescription").and_then(Value::as_str).unwrap_or_default();
+        let kind = if desc.contains("Wireless") || desc.contains("Wi-Fi") {
+            "wifi"
+        } else if desc.contains("Ethernet") {
+            "ethernet"
+        } else {
+            ""
+        };
         rows.push(json!({
             "name": name.chars().take(120).collect::<String>(),
-            "kind": if desc.contains("Wireless") || desc.contains("Wi-Fi") { "wifi" }
-                else if desc.contains("Ethernet") { "ethernet" } else { Value::Null },
+            "kind": if kind.is_empty() { Value::Null } else { Value::String(kind.into()) },
             "up": status == "Up",
             "addresses": [],
         }));
