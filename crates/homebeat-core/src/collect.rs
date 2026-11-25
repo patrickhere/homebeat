@@ -287,12 +287,14 @@ mod tests {
         // collected_at parses back as a date-looking string
         assert!(body["collected_at"].as_str().unwrap().ends_with('Z'));
         // the collectors that exist on this platform send real shapes:
-        // account always, battery reports presence, security has the av name
-        assert!(body["account"].is_object());
-        assert!(body["account"]["is_admin"].is_boolean());
-        assert!(body["battery"].get("present").is_some());
+        // account and battery on mac and linux, the mac extras on mac.
+        // windows reports only os for now, so the rest are explicit nulls.
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(body["account"].is_object());
+            assert!(body["account"]["is_admin"].is_boolean());
+            assert!(body["battery"].get("present").is_some());
+        }
         if cfg!(target_os = "macos") {
-            assert!(body["security"].is_object());
             assert_eq!(body["security"]["av_name"], "xprotect");
             assert!(body["updates"]["pending"].is_array());
             assert!(body["backup"].get("kind").is_some());

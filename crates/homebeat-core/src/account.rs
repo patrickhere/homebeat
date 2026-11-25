@@ -2,11 +2,17 @@ use serde_json::{json, Value};
 use std::process::Command;
 
 /// who is logged in and whether they can administer the machine.
-/// `id` behaves the same on mac and linux, so one collector serves both.
+/// `id` behaves the same on mac and linux, so one collector serves both;
+/// windows has no `id`, so it reports nothing rather than empty strings.
 pub fn collect() -> Value {
-    let user = capture(|| Command::new("id").arg("-un").output());
-    let groups = capture(|| Command::new("id").args(["-Gn"]).output());
-    parse(&user, &groups)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let user = capture(|| Command::new("id").arg("-un").output());
+        let groups = capture(|| Command::new("id").args(["-Gn"]).output());
+        parse(&user, &groups)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Value::Null
 }
 
 /// testable core: a user name and a space-separated group list

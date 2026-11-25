@@ -50,12 +50,13 @@ fn parse_health(max_capacity: Option<&str>, cycles: Option<&str>, condition: Opt
 fn sysfs() -> Value {
     // /sys/class/power_supply/BAT0 (or BAT1, BATC...): present when the dir exists
     let base = std::path::Path::new("/sys/class/power_supply");
-    let Some(bat) = std::fs::read_dir(base).ok().and_then(|mut d| {
-        d.by_ref().find(|e| e.file_name().to_string_lossy().starts_with("BAT"))
+    let Some(dir) = std::fs::read_dir(base).ok().and_then(|mut d| {
+        d.by_ref().find(|e| e.as_ref().is_ok_and(|entry|
+                entry.file_name().to_string_lossy().starts_with("BAT")))
+            .and_then(Result::ok).map(|e| e.path())
     }) else {
         return json!({ "present": false });
     };
-    let dir = bat.path();
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok()
         .map(|s| s.trim().to_string());
     // kernels report microamp-hours (charge_*) or microwatt-hours (energy_*)
