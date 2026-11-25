@@ -75,11 +75,16 @@ pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
     if app.rl.over(&format!("checkin:{device_id}"), 120) {
         return err(StatusCode::TOO_MANY_REQUESTS, "too many check-ins, try again in an hour");
     }
-    if body.len() > 64 * 1024 {
+    // apps and startup are snapshots, not per-checkin history: the full
+    // apps list is hundreds of kb, and storing it in every check-in row
+    // would balloon the db. the device carries the latest copy (shown on
+    // its page); the 7-day raw history keeps everything else
+    if body.len() > 1024 * 1024 {
         return err(StatusCode::PAYLOAD_TOO_LARGE, "too big");
     }
-    let Ok(data) = serde_json::from_slice::<Value>(&body) else {
-        return err(StatusCode::BAD_REQUEST, "not json");
+    let mut data: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return err(StatusCode::BAD_REQUEST, "not json"),
     };
     if data.get("schema") != Some(&json!(1)) {
         return err(StatusCode::BAD_REQUEST, "schema: expected 1");
@@ -93,6 +98,17 @@ pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
     let flags_json = serde_json::to_string(&found.iter()
         .map(|f| json!({"level": f.level, "text": f.text})).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into());
 
+    // the heavy categories leave the per-checkin history and land in the
+    // device's snapshot slots instead
+    let mut snapshots: Vec<(&str, Value)> = Vec::new();
+    for kind in ["apps", "startup"] {
+        if let Some(v) = data.as_object_mut().and_then(|o| o.remove(kind)) {
+            if v.is_array() {
+                snapshots.push((kind, v));
+            }
+        }
+    }
+
     // a state change worth pinging: a worse light, or back after a week away
     let (was_offline, got_worse) = match app.store.device_snapshot(&device_id) {
         Some((Some(last_checkin), last_light)) => {
@@ -102,7 +118,11 @@ pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
         }
         _ => (false, false),
     };
-    app.store.add_checkin(&device_id, &String::from_utf8_lossy(&body), &flags_json, light, now);
+    let stripped = serde_json::to_string(&data).unwrap_or_else(|_| String::from_utf8_lossy(&body).to_string());
+    app.store.add_checkin(&device_id, &stripped, &flags_json, light, now);
+    for (kind, v) in snapshots {
+        app.store.set_snapshot(&device_id, kind, &v.to_string(), now);
+    }
     app.store.prune(now);
     if got_worse || was_offline {
         let who = data.get("hostname").and_then(Value::as_str).filter(|s| !s.is_empty())

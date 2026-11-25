@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS channels (
   config TEXT NOT NULL DEFAULT '{}',
   created REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS snapshots (
+  device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  data TEXT NOT NULL,
+  updated REAL NOT NULL,
+  PRIMARY KEY (device_id, kind)
+);
 ";
 
 /// the built-in daily cap; the admin can set their own on the tokens page
@@ -398,6 +405,26 @@ impl Store {
                 config: r.get(3)?, created: r.get(4)?,
             })
         }).ok()
+    }
+
+    /// a device's latest heavy facts (apps, startup): one row per kind,
+    /// replaced on every check-in that carries them
+    pub fn set_snapshot(&self, device_id: &str, kind: &str, data: &str, now: f64) {
+        let db = self.db.lock().unwrap();
+        let _ = db.execute(
+            "INSERT INTO snapshots(device_id, kind, data, updated) VALUES(?1, ?2, ?3, ?4) \
+             ON CONFLICT(device_id, kind) DO UPDATE SET data = excluded.data, updated = excluded.updated",
+            rusqlite::params![device_id, kind, data, now]);
+    }
+
+    pub fn snapshots(&self, device_id: &str) -> Vec<(String, String, f64)> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut rows) = db.prepare(
+            "SELECT kind, data, updated FROM snapshots WHERE device_id = ?1") else { return vec![] };
+        let Ok(iter) = rows.query_map([device_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
+        }) else { return vec![] };
+        iter.flatten().collect()
     }
 }
 

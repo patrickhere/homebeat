@@ -12,6 +12,15 @@ pub const BATTERY_EVERY: Duration = Duration::from_secs(3600);
 pub const SECURITY_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const UPDATES_EVERY: Duration = Duration::from_secs(24 * 3600);
 pub const BACKUP_EVERY: Duration = Duration::from_secs(3600);
+/// the apps scan is the slowest thing the agent does (mac: every
+/// bundle on the disk), so it is the one thing the plan cadenced to
+/// once a day
+pub const APPS_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// the sticker facts never change, but re-reading them is nearly free
+pub const HARDWARE_EVERY: Duration = Duration::from_secs(24 * 3600);
+pub const STARTUP_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub const NETWORK_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub const PENDING_REBOOT_EVERY: Duration = Duration::from_secs(6 * 3600);
 
 /// last-known values per category, reused until their window expires.
 /// lives in the daemon process: a restart collects everything once, which
@@ -23,6 +32,11 @@ pub struct Cache {
     security: Option<(Instant, Value)>,
     updates: Option<(Instant, Value)>,
     backup: Option<(Instant, Value)>,
+    hardware: Option<(Instant, Value)>,
+    apps: Option<(Instant, Value)>,
+    startup: Option<(Instant, Value)>,
+    network: Option<(Instant, Value)>,
+    pending_reboot: Option<(Instant, Value)>,
 }
 
 fn slot(slot: &mut Option<(Instant, Value)>, every: Duration, collect: impl FnOnce() -> Value) -> Value {
@@ -45,6 +59,10 @@ pub fn checkin_body() -> Value {
 /// the check-in body over a long-lived cache: fresh cheap facts, cached
 /// expensive ones.
 pub fn checkin_body_with(cache: &mut Cache) -> Value {
+    // pending reboot is an os field by plan, but its probes are not
+    // free on every platform, so it runs on its own window
+    let mut os = os();
+    os["pending_reboot"] = slot(&mut cache.pending_reboot, PENDING_REBOOT_EVERY, pending_reboot);
     json!({
         "schema": 1,
         "collected_at": iso_now(),
@@ -52,12 +70,35 @@ pub fn checkin_body_with(cache: &mut Cache) -> Value {
         "hostname": hostname(),
         "account": crate::account::collect(),
         "uptime_seconds": uptime(),
-        "os": os(),
+        "os": os,
+        "hardware": slot(&mut cache.hardware, HARDWARE_EVERY, crate::hardware::collect),
         "disks": slot(&mut cache.disks, DISKS_EVERY, disks),
         "battery": slot(&mut cache.battery, BATTERY_EVERY, crate::battery::collect),
         "security": slot(&mut cache.security, SECURITY_EVERY, crate::security::collect),
         "updates": slot(&mut cache.updates, UPDATES_EVERY, crate::updates::collect),
         "backup": slot(&mut cache.backup, BACKUP_EVERY, crate::backup::collect),
+        "apps": slot(&mut cache.apps, APPS_EVERY, crate::apps::collect),
+        "startup": slot(&mut cache.startup, STARTUP_EVERY, crate::startup::collect),
+        "network": slot(&mut cache.network, NETWORK_EVERY, crate::network::collect),
+        "agent": agent_self(),
+    })
+}
+
+/// what the agent knows about itself: the running version, when this
+/// machine joined, when it last took an update. read from the state
+/// files, so it is honest even under a fresh binary
+fn agent_self() -> Value {
+    let dir = crate::state_dir().ok();
+    let read = |name: &str| dir.as_ref().and_then(|d| {
+        std::fs::read_to_string(d.join(name)).ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    });
+    json!({
+        "version": crate::VERSION,
+        "last_update": read("update.json").and_then(|u| u.get("at").cloned())
+            .unwrap_or(Value::Null),
+        "enrolled_at": read("config.json").and_then(|c| c.get("enrolled_at").cloned())
+            .filter(|v| v.is_string()).unwrap_or(Value::Null),
     })
 }
 
@@ -307,6 +348,46 @@ fn last_boot() -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// "this machine is waiting for you to restart it". macos has no
+/// standard signal, so it stays null there rather than guessed
+#[cfg(target_os = "macos")]
+fn pending_reboot() -> Value {
+    Value::Null
+}
+
+/// debian and ubuntu raise a flag file; fedora and rhel answer through
+/// dnf's exit code (1 = reboot wanted)
+#[cfg(target_os = "linux")]
+fn pending_reboot() -> Value {
+    if std::fs::read_to_string("/run/reboot-required").is_ok() {
+        return Value::Bool(true);
+    }
+    if let Ok(o) = Command::new("dnf").args(["needs-restarting", "-r"]).output() {
+        return Value::Bool(o.status.code() == Some(1));
+    }
+    Value::Null
+}
+
+/// the two reboot keys windows update and the component store raise,
+/// plus the pending file renames
+#[cfg(target_os = "windows")]
+fn pending_reboot() -> Value {
+    let script = r#"
+$pending = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+) | Where-Object { Test-Path $_ }
+if (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue) { $pending += 'files' }
+ConvertTo-Json -Compress -InputObject ([bool]$pending)
+"#;
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script]).output();
+    match out {
+        Ok(o) if o.status.success() => serde_json::from_slice(&o.stdout).unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
 /// real mounts only, in gb. the checkup script proved both sources out:
 /// system_profiler on mac (physical volumes + smart, no df noise),
 /// /proc/mounts on linux (real filesystem types, one row per device).
@@ -439,7 +520,7 @@ fn iso_from_epoch(epoch: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
-fn iso_now() -> String {
+pub fn iso_now() -> String {
     iso_from_epoch(now_epoch())
 }
 

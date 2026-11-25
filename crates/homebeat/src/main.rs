@@ -70,7 +70,10 @@ fn enroll(args: &[String]) -> ExitCode {
             if identity.device_id.is_empty() || identity.device_secret.is_empty() {
                 return fail("the server's answer was missing its id or secret".into());
             }
-            let config = homebeat_core::identity::Config { server_url: url.to_string() };
+            let config = homebeat_core::identity::Config {
+                server_url: url.to_string(),
+                enrolled_at: Some(homebeat_core::collect::iso_now()),
+            };
             if let Err(e) = config.save(&dir).and_then(|_| identity.save(&dir)) {
                 return fail(format!("enrolled, but could not save state: {e}"));
             }
@@ -173,6 +176,7 @@ fn daemon() -> ExitCode {
                    homebeat_core::update::check(&url, homebeat_core::VERSION) {
                 if let Ok(bytes) = homebeat_core::update::download(&artifact, &sha256) {
                     if homebeat_core::update::install(&bytes).is_ok() {
+                        homebeat_core::update::record_update(&version);
                         eprintln!("updated to {version}; restarting into it");
                         // keepalive services restart us into the new binary
                         return ExitCode::SUCCESS;
@@ -206,6 +210,7 @@ fn update() -> ExitCode {
             };
             match homebeat_core::update::install(&bytes) {
                 Ok(path) => {
+                    homebeat_core::update::record_update(&version);
                     println!("updated to {version}. the new binary sits at {path}; \
                               a restart (or the service doing it for you) runs it");
                     ExitCode::SUCCESS

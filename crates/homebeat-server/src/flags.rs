@@ -37,6 +37,10 @@ pub fn compute_flags(data: &Value, now: f64) -> Vec<Flag> {
         out.push(Flag { level: "red", text: "antivirus is off".into() });
     }
 
+    if data.pointer("/os/pending_reboot") == Some(&Value::Bool(true)) {
+        out.push(Flag { level: "amber", text: "waiting for a restart".into() });
+    }
+
     if data.pointer("/os/platform").and_then(Value::as_str) == Some("windows") {
         if let Some(build) = windows_build(data) {
             if build < 22000 {

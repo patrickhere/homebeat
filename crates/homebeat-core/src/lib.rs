@@ -3,13 +3,17 @@
 //! server client land here as the build proceeds.
 
 pub mod account;
+pub mod apps;
 pub mod backup;
 pub mod battery;
 pub mod client;
 pub mod collect;
+pub mod hardware;
 pub mod identity;
+pub mod network;
 pub mod security;
 pub mod service;
+pub mod startup;
 pub mod update;
 pub mod updates;
 

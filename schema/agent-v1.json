@@ -117,6 +117,64 @@
       "null"
      ],
      "maxLength": 40
+    },
+    "pending_reboot": {
+     "type": [
+      "boolean",
+      "null"
+     ],
+     "description": "the computer has installed updates and is waiting for you to restart it."
+    }
+   }
+  },
+  "hardware": {
+   "description": {
+    "type": [
+     "object",
+     "null"
+    ],
+    "additionalProperties": false,
+    "properties": {
+     "manufacturer": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 120
+     },
+     "model": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 160
+     },
+     "serial": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 160
+     },
+     "cpu": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 160
+     },
+     "memory_gb": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "cpu_cores": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     }
     }
    }
   },
@@ -340,6 +398,142 @@
       "null"
      ],
      "maxLength": 40
+    }
+   }
+  },
+  "apps": {
+   "description": {
+    "type": [
+     "array",
+     "null"
+    ],
+    "items": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "maxLength": 300
+      },
+      "version": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "maxLength": 120
+      },
+      "publisher": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "maxLength": 300
+      }
+     }
+    }
+   }
+  },
+  "startup": {
+   "description": {
+    "type": [
+     "array",
+     "null"
+    ],
+    "items": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "maxLength": 300
+      },
+      "location": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "maxLength": 120
+      }
+     }
+    }
+   }
+  },
+  "network": {
+   "description": {
+    "type": [
+     "array",
+     "null"
+    ],
+    "items": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "maxLength": 120
+      },
+      "kind": {
+       "type": [
+        "string",
+        "null"
+       ],
+       "maxLength": 40
+      },
+      "up": {
+       "type": [
+        "boolean",
+        "null"
+       ]
+      },
+      "addresses": {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "maxLength": 45
+       }
+      }
+     }
+    }
+   }
+  },
+  "agent": {
+   "description": {
+    "type": [
+     "object",
+     "null"
+    ],
+    "additionalProperties": false,
+    "properties": {
+     "version": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 20
+     },
+     "last_update": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 40
+     },
+     "enrolled_at": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 40
+     }
     }
    }
   }

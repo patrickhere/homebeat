@@ -114,6 +114,16 @@ pub fn download(url: &str, want_sha256: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// remember what now runs here, so the agent self-report can answer
+/// "when did this machine last take an update"
+pub fn record_update(version: &str) {
+    let Ok(dir) = crate::state_dir() else { return };
+    let _ = std::fs::write(dir.join("update.json"), serde_json::json!({
+        "version": version,
+        "at": crate::collect::iso_now(),
+    }).to_string());
+}
+
 /// put the verified binary where this one lives. unix renames over the
 /// running file and the caller exits so the service restarts into it;
 /// windows cannot replace a running exe, so the new one parks beside it

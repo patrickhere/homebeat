@@ -41,10 +41,15 @@ pub fn save_private(dir: &Path, name: &str, bytes: Vec<u8>) -> Result<(), String
     Ok(())
 }
 
-/// where the agent finds its server. written once by enroll.
+/// where the agent finds its server. written once by enroll, so
+/// `enrolled_at` rides along as the machine's join date.
 #[derive(Serialize, Deserialize)]
 pub struct Config {
     pub server_url: String,
+    /// when this machine enrolled; absent in config files from before
+    /// the field existed, which is exactly what null means here
+    #[serde(default)]
+    pub enrolled_at: Option<String>,
 }
 
 const CONFIG_FILE: &str = "config.json";
