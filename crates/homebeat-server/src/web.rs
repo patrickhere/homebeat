@@ -149,6 +149,15 @@ fn tokens_page(app: &App, fresh: Option<&str>, _error: &str) -> Response {
         r#"<p class="fresh">new token (shown once, copy it now):<br><code>{}</code></p>"#, esc(t)))
         .unwrap_or_default();
     let now = api::now_epoch();
+    // the staged rollout gates: which version each channel may take.
+    // empty means "no ceiling", the default before any release ships
+    let (stable, canary) = app.store.rollout_versions();
+    let set_field = |name: &str, v: &Option<String>| format!(
+        r#"<form method="post" action="/rollout"><input type="hidden" name="channel" value="{name}">\
+           <input name="version" value="{}" placeholder="no ceiling" maxlength="20"> {name} <button>set</button></form>"#,
+        esc(v.as_deref().unwrap_or("")));
+    let rollout = format!(r#"<p>release gates: {} {}</p>"#,
+        set_field("stable", &stable), set_field("canary", &canary));
     // the daily tripwire: the admin's own number, with a one-click lift
     // when it has tripped
     let cap = app.store.daily_new_devices_cap();
@@ -179,6 +188,7 @@ fn tokens_page(app: &App, fresh: Option<&str>, _error: &str) -> Response {
         {fresh_html}
         <form method="post" action="/tokens"><input name="machines" value="{}" type="number" min="1" max="1000"> machines allowed <button>mint a new token</button></form>
         {window}
+        {rollout}
         <table><thead><tr><th>token</th><th>created</th><th>status</th><th>note</th><th></th></tr></thead>
         <tbody>{rows}</tbody></table>
         <p><a href="/">back to computers</a></p>"#, store::TOKEN_BUDGET)).into_response()
@@ -528,6 +538,12 @@ pub async fn device(State(app): State<App>, headers: HeaderMap, Path(id): Path<S
                <input name="person" value="{}" list="people" placeholder="person"><datalist id="people">{options}</datalist>\
                <button>set</button></form>"#, esc(&d.id), esc(current)));
     }
+    // the release channel: canary takes the new version first
+    body.push_str(&format!(
+        r#"<h2>release channel</h2><form method="post" action="/devices/{}/channel">\
+           <input name="channel" value="{}" placeholder="stable or canary" maxlength="10">\
+           <button>set</button></form><p class="loc">a canary takes a new release first, when its gate opens</p>"#,
+        esc(&d.id), esc(&d.update_channel)));
     page(&d.hostname, &body).into_response()
 }
 
@@ -716,6 +732,28 @@ pub async fn set_device_person(State(app): State<App>, headers: HeaderMap,
     } else {
         app.store.set_device_person(&id, &person);
     }
+    Redirect::to(&format!("/devices/{id}")).into_response()
+}
+
+/// POST /rollout - set or clear one channel's gate. the field's own
+/// channel decides which: stable or canary
+pub async fn set_rollout_version(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let raw = String::from_utf8_lossy(&body).to_string();
+    app.store.set_rollout_version(&form_value(&raw, "channel"), &form_value(&raw, "version"));
+    Redirect::to("/tokens").into_response()
+}
+
+/// POST /devices/{id}/channel - stable or canary. anything else bounces
+pub async fn set_device_channel(State(app): State<App>, headers: HeaderMap,
+                                Path(id): Path<String>, body: Bytes) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let raw = String::from_utf8_lossy(&body).to_string();
+    app.store.set_device_channel(&id, &form_value(&raw, "channel"));
     Redirect::to(&format!("/devices/{id}")).into_response()
 }
 

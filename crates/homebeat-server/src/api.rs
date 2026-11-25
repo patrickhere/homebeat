@@ -134,6 +134,9 @@ pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
     (StatusCode::OK, Json(json!({
         "ok": true,
         "checkin_interval": interval.clamp(store::CHECKIN_MIN, store::CHECKIN_MAX),
+        // the staged rollout gate: the newest version this machine's
+        // channel may run. absent means no ceiling
+        "update_gate": app.store.update_gate(&device_id),
     }))).into_response()
 }
 
@@ -238,5 +241,25 @@ mod tests {
         let old = router.clone().oneshot(req("POST", "/api/checkin",
             &[("x-device-id", &id), ("x-device-secret", &secret)], r#"{"schema":9}"#)).await.unwrap();
         assert_eq!(old.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_checkin_answer_carries_the_rollout_gate() {
+        let (app, router) = api().await;
+        let (id, secret) = app.store.register_agent_device(0.0, "gated", "linux", "Debian", "0.1").unwrap();
+        // no gate set: the answer has no ceiling
+        let back = router.clone().oneshot(req("POST", "/api/checkin",
+            &[("x-device-id", &id), ("x-device-secret", &secret)],
+            r#"{"schema":1,"os":{"platform":"linux"}}"#)).await.unwrap();
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(back.into_body(), 65536).await.unwrap()).unwrap();
+        assert!(v.get("update_gate").is_some());
+        assert_eq!(v["update_gate"], Value::Null);
+        // a gate set: the machine learns its ceiling with the interval
+        app.store.set_rollout_version("stable", "0.2.0");
+        let back = router.clone().oneshot(req("POST", "/api/checkin",
+            &[("x-device-id", &id), ("x-device-secret", &secret)],
+            r#"{"schema":1,"os":{"platform":"linux"}}"#)).await.unwrap();
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(back.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v["update_gate"], "0.2.0");
     }
 }

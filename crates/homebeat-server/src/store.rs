@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS devices (
   first_seen REAL NOT NULL,
   last_seen REAL NOT NULL,
   last_checkin REAL,
-  quiet_alerted INTEGER NOT NULL DEFAULT 0
+  quiet_alerted INTEGER NOT NULL DEFAULT 0,
+  update_channel TEXT NOT NULL DEFAULT 'stable'
 );
 CREATE INDEX IF NOT EXISTS devices_first_seen ON devices(first_seen);
 CREATE TABLE IF NOT EXISTS checkins (
@@ -121,6 +122,7 @@ impl Store {
         let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN budget INTEGER NOT NULL DEFAULT 5", []);
         let _ = db.execute("ALTER TABLE devices ADD COLUMN quiet_alerted INTEGER NOT NULL DEFAULT 0", []);
         let _ = db.execute("ALTER TABLE devices ADD COLUMN person_id INTEGER REFERENCES people(id) ON DELETE SET NULL", []);
+        let _ = db.execute("ALTER TABLE devices ADD COLUMN update_channel TEXT NOT NULL DEFAULT 'stable'", []);
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
             .map_err(|e| e.to_string())?;
         Ok(Store { db: Mutex::new(db) })
@@ -374,7 +376,7 @@ impl Store {
         let db = self.db.lock().unwrap();
         let Ok(mut rows) = db.prepare(
             "SELECT d.id, d.hostname, d.platform, d.os_name, d.agent_version, d.flags, d.last_light, \
-             d.last_checkin, d.group_name, d.quiet_alerted, p.name \
+             d.last_checkin, d.group_name, d.quiet_alerted, p.name, d.update_channel \
              FROM devices d LEFT JOIN people p ON p.id = d.person_id \
              ORDER BY (d.group_name = '') DESC, d.group_name, d.last_seen DESC") else { return vec![] };
         let Ok(iter) = rows.query_map([], |r| {
@@ -382,7 +384,7 @@ impl Store {
                 id: r.get(0)?, hostname: r.get(1)?, platform: r.get(2)?, os_name: r.get(3)?,
                 agent_version: r.get(4)?, flags: r.get(5)?, light: r.get(6)?,
                 last_checkin: r.get(7)?, group_name: r.get(8)?, quiet_alerted: r.get::<_, i64>(9)? != 0,
-                person_name: r.get(10)?,
+                person_name: r.get(10)?, update_channel: r.get(11)?,
             })
         }) else { return vec![] };
         iter.flatten().collect()
@@ -393,13 +395,13 @@ impl Store {
         let db = self.db.lock().unwrap();
         db.query_row(
             "SELECT d.id, d.hostname, d.platform, d.os_name, d.agent_version, d.flags, d.last_light, \
-             d.last_checkin, d.group_name, d.quiet_alerted, p.name \
+             d.last_checkin, d.group_name, d.quiet_alerted, p.name, d.update_channel \
              FROM devices d LEFT JOIN people p ON p.id = d.person_id WHERE d.id = ?1", [id], |r| {
             Ok(Device {
                 id: r.get(0)?, hostname: r.get(1)?, platform: r.get(2)?, os_name: r.get(3)?,
                 agent_version: r.get(4)?, flags: r.get(5)?, light: r.get(6)?,
                 last_checkin: r.get(7)?, group_name: r.get(8)?, quiet_alerted: r.get::<_, i64>(9)? != 0,
-                person_name: r.get(10)?,
+                person_name: r.get(10)?, update_channel: r.get(11)?,
             })
         }).ok()
     }
@@ -482,6 +484,59 @@ impl Store {
         let _ = db.execute("UPDATE devices SET person_id = NULL WHERE id = ?1", [device_id]);
     }
 
+    /// staged rollout: this device's channel. anything unrecognized reads
+    /// as stable, the cautious answer
+    pub fn set_device_channel(&self, device_id: &str, channel: &str) -> bool {
+        let channel = channel.trim().to_lowercase();
+        if channel != "canary" && channel != "stable" {
+            return false;
+        }
+        let db = self.db.lock().unwrap();
+        db.execute("UPDATE devices SET update_channel = ?1 WHERE id = ?2",
+                   rusqlite::params![channel, device_id])
+            .map(|n| n > 0).unwrap_or(false)
+    }
+
+    /// text meta, for rollout versions and other non-numeric settings
+    fn set_meta_text(&self, key: &str, value: Option<String>) {
+        let db = self.db.lock().unwrap();
+        let _ = match value {
+            Some(v) => db.execute("INSERT INTO meta(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                                  rusqlite::params![key, v]),
+            None => db.execute("INSERT INTO meta(k, v) VALUES(?1, NULL) ON CONFLICT(k) DO UPDATE SET v = NULL",
+                               rusqlite::params![key]),
+        };
+    }
+
+    /// the version this device's channel is currently allowed to run:
+    /// the canary gate when the device is a canary, else the stable one.
+    /// no gate set means the channel has no ceiling - the cautious
+    /// default while only one release exists
+    pub fn update_gate(&self, device_id: &str) -> Option<String> {
+        let db = self.db.lock().unwrap();
+        let channel: String = db.query_row("SELECT update_channel FROM devices WHERE id = ?1",
+                                           [device_id], |r| r.get(0)).unwrap_or_else(|_| "stable".into());
+        let key = if channel == "canary" { "rollout_canary_version" } else { "rollout_stable_version" };
+        self.meta(&db, key).filter(|v| !v.is_empty())
+    }
+
+    /// the admin's gates, for the rollout form: (stable, canary)
+    pub fn rollout_versions(&self) -> (Option<String>, Option<String>) {
+        let db = self.db.lock().unwrap();
+        (self.meta(&db, "rollout_stable_version").filter(|v| !v.is_empty()),
+         self.meta(&db, "rollout_canary_version").filter(|v| !v.is_empty()))
+    }
+
+    /// set or clear one gate: "stable" or "canary" decides which
+    pub fn set_rollout_version(&self, channel: &str, version: &str) {
+        let key = match channel.trim().to_lowercase().as_str() {
+            "canary" => "rollout_canary_version",
+            _ => "rollout_stable_version",
+        };
+        let v = version.trim();
+        self.set_meta_text(key, if v.is_empty() { None } else { Some(v.to_string()) });
+    }
+
     /// where state-change pings go. one row per target, so a family can
     /// have a phone each; kind + a small config json, see notify.rs
     pub fn add_channel(&self, now: f64, kind: &str, note: &str, config: &str) -> Result<i64, String> {
@@ -557,6 +612,8 @@ pub struct Device {
     pub quiet_alerted: bool,
     /// whose machine this is, when the admin has said
     pub person_name: Option<String>,
+    /// the staged rollout channel, "stable" or "canary"
+    pub update_channel: String,
 }
 
 #[derive(Clone)]
@@ -797,5 +854,24 @@ mod tests {
         // a check-in clears it: the next silence pings again
         s.add_checkin(&id, r#"{"hostname":"mom-laptop"}"#, "[]", "green", 0.0);
         assert!(!s.list_devices()[0].quiet_alerted);
+    }
+
+    #[test]
+    fn a_canary_runs_ahead_of_the_stable_crowd() {
+        let s = store();
+        let (id, _) = s.register_agent_device(0.0, "h", "linux", "Debian", "0.1").unwrap();
+        // no gates set: no ceiling, the default while one release exists
+        assert_eq!(s.update_gate(&id), None);
+        s.set_rollout_version("stable", "0.1.0");
+        s.set_rollout_version("canary", "0.2.0");
+        assert_eq!(s.update_gate(&id).as_deref(), Some("0.1.0"));
+        assert!(s.set_device_channel(&id, "canary"));
+        assert_eq!(s.update_gate(&id).as_deref(), Some("0.2.0"));
+        // unknown channel names never stick: cautious by construction
+        assert!(!s.set_device_channel(&id, "beta"));
+        assert_eq!(s.update_gate(&id).as_deref(), Some("0.2.0"));
+        // and clearing a gate removes the ceiling
+        s.set_rollout_version("canary", "");
+        assert_eq!(s.update_gate(&id), None);
     }
 }

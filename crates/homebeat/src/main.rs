@@ -155,6 +155,9 @@ fn daemon() -> ExitCode {
     // self-update: checked once a day, never blocking a check-in for long
     let mut last_update_check = std::time::Instant::now();
     eprintln!("homebeat daemon: checking in to {}", config.server_url);
+    // the staged rollout gate, learned from each check-in: the newest
+    // version this machine's channel may run. none means no ceiling
+    let mut update_gate: Option<String> = None;
     loop {
         let body = homebeat_core::collect::checkin_body_with(&mut cache);
         match homebeat_core::client::checkin(&config.server_url, &identity.device_id,
@@ -165,6 +168,7 @@ fn daemon() -> ExitCode {
                         interval = i.clamp(300, 86400);
                     }
                 }
+                update_gate = out["update_gate"].as_str().map(String::from);
             }
             Err(e) => eprintln!("check-in failed: {e}"),
         }
@@ -174,12 +178,23 @@ fn daemon() -> ExitCode {
                 .unwrap_or_else(|_| homebeat_core::update::MANIFEST_URL.into());
             if let Ok(homebeat_core::update::Update::Available { version, url: artifact, sha256 }) =
                    homebeat_core::update::check(&url, homebeat_core::VERSION) {
-                if let Ok(bytes) = homebeat_core::update::download(&artifact, &sha256) {
-                    if homebeat_core::update::install(&bytes).is_ok() {
-                        homebeat_core::update::record_update(&version);
-                        eprintln!("updated to {version}; restarting into it");
-                        // keepalive services restart us into the new binary
-                        return ExitCode::SUCCESS;
+                // the channel's ceiling decides before anything downloads:
+                // a held-back machine costs nothing and says so once a day
+                let held = match &update_gate {
+                    Some(gate) if !version_at_most(&version, gate) => {
+                        eprintln!("update to {version} is held back: this machine's channel is gated at {gate}");
+                        true
+                    }
+                    _ => false,
+                };
+                if !held {
+                    if let Ok(bytes) = homebeat_core::update::download(&artifact, &sha256) {
+                        if homebeat_core::update::install(&bytes).is_ok() {
+                            homebeat_core::update::record_update(&version);
+                            eprintln!("updated to {version}; restarting into it");
+                            // keepalive services restart us into the new binary
+                            return ExitCode::SUCCESS;
+                        }
                     }
                 }
             }
@@ -204,6 +219,22 @@ fn daemon() -> ExitCode {
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// "0.2.0" <= "0.10.0", numerically per dot, missing parts are zero.
+/// this is the whole semver machinery a family updater needs
+fn version_at_most(v: &str, gate: &str) -> bool {
+    let parts = |s: &str| s.trim_start_matches('v').split('.')
+        .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+        .map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<u64>>();
+    let (a, b) = (parts(v), parts(gate));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x < y;
+        }
+    }
+    true
 }
 
 /// look for a signed update, verify it, put it in place. run by hand or by
@@ -502,6 +533,16 @@ fn pretty_duration(secs: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn versions_compare_numerically_not_lexicographically() {
+        assert!(version_at_most("0.2.0", "0.2.0"));
+        assert!(version_at_most("0.2.0", "0.10.0"));
+        assert!(!version_at_most("0.10.0", "0.2.0"));
+        assert!(version_at_most("0.2", "0.2.1"));
+        assert!(!version_at_most("1.0.0", "0.9.9"));
+        // a non-numeric gate part reads as zero, never as "bigger"
+        assert!(!version_at_most("1.0.0", "banana"));
+    }
     #[test]
     fn durations_read_like_a_person() {
         assert_eq!(pretty_duration(0), "0 s");
