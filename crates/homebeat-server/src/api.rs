@@ -184,7 +184,7 @@ mod tests {
             &[("x-enroll-token", "wrong")], r#"{"hostname":"h"}"#)).await.unwrap();
         assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
         // minted token accepted
-        let token = app.store.mint_enroll_token(0.0, "test");
+        let token = app.store.mint_enroll_token(0.0, "test", store::TOKEN_BUDGET);
         let ok = router.clone().oneshot(req("POST", "/api/enroll",
             &[("x-enroll-token", &token)], r#"{"hostname":"mom-laptop","platform":"mac","os":"macOS 15","agent_version":"0.1"}"#)).await.unwrap();
         assert_eq!(ok.status(), StatusCode::CREATED);

@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS enroll_tokens (
   revoked INTEGER NOT NULL DEFAULT 0,
   note TEXT NOT NULL DEFAULT '',
   used_at REAL,
-  used_count INTEGER NOT NULL DEFAULT 0
+  used_count INTEGER NOT NULL DEFAULT 0,
+  budget INTEGER NOT NULL DEFAULT 5
 );
 CREATE TABLE IF NOT EXISTS checkin_daily (
   device_id TEXT NOT NULL,
@@ -78,8 +79,9 @@ CREATE TABLE IF NOT EXISTS checkin_daily (
 );
 ";
 
+/// the built-in daily cap; the admin can set their own on the tokens page
 pub const NEW_DEVICES_PER_DAY: i64 = 5;
-/// each mint enrolls up to this many machines before it is spent
+/// the built-in per-token budget; a mint can carry its own number
 pub const TOKEN_BUDGET: i64 = 5;
 pub const CHECKIN_MIN: i64 = 300;
 pub const CHECKIN_MAX: i64 = 86400;
@@ -95,6 +97,7 @@ impl Store {
         let _ = db.execute("ALTER TABLE devices ADD COLUMN group_name TEXT NOT NULL DEFAULT ''", []);
         let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN used_at REAL", []);
         let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0", []);
+        let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN budget INTEGER NOT NULL DEFAULT 5", []);
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
             .map_err(|e| e.to_string())?;
         Ok(Store { db: Mutex::new(db) })
@@ -111,35 +114,56 @@ impl Store {
         };
     }
 
+    /// the admin's own daily cap, or the built-in default. zero locks new
+    /// devices out entirely
+    fn new_devices_cap(&self, db: &Connection) -> i64 {
+        self.meta(db, "new_devices_per_day")
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|v| v as i64)
+            .filter(|v| *v >= 0)
+            .unwrap_or(NEW_DEVICES_PER_DAY)
+    }
+
+    pub fn daily_new_devices_cap(&self) -> i64 {
+        let db = self.db.lock().unwrap();
+        self.new_devices_cap(&db)
+    }
+
+    pub fn set_new_devices_cap(&self, cap: i64) {
+        let db = self.db.lock().unwrap();
+        self.set_meta(&db, "new_devices_per_day", Some(cap.clamp(0, 1000) as f64));
+    }
+
     pub fn enroll_token_ok(&self, token: &str) -> bool {
         if token.is_empty() {
             return false;
         }
         let db = self.db.lock().unwrap();
-        let Ok(mut rows) = db.prepare("SELECT hash, revoked, used_count FROM enroll_tokens") else { return false };
+        let Ok(mut rows) = db.prepare("SELECT hash, revoked, used_count, budget FROM enroll_tokens") else { return false };
         let Ok(iter) = rows.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
         }) else { return false };
         let given = hash(token);
         for row in iter.flatten() {
-            let (h, revoked, used) = row;
-            // a mint carries a budget: a spent-out or revoked token is as
-            // dead as each other. the spend itself re-checks the budget,
-            // this is just the early answer
-            if revoked == 0 && used < TOKEN_BUDGET && ct_eq(h.as_bytes(), given.as_bytes()) {
+            let (h, revoked, used, budget) = row;
+            // a mint carries its own budget: a spent-out or revoked token
+            // is as dead as each other. the spend itself re-checks the
+            // budget, this is just the early answer
+            if revoked == 0 && used < budget && ct_eq(h.as_bytes(), given.as_bytes()) {
                 return true;
             }
         }
         false
     }
 
-    /// raw token shown once; only its hash is kept
-    pub fn mint_enroll_token(&self, now: f64, note: &str) -> String {
+    /// raw token shown once; only its hash is kept. `budget` is the
+    /// admin's own machine count for this mint, at least one
+    pub fn mint_enroll_token(&self, now: f64, note: &str, budget: i64) -> String {
         let token = random_hex(32);
         let db = self.db.lock().unwrap();
         let note: String = note.chars().take(200).collect();
-        let _ = db.execute("INSERT INTO enroll_tokens(hash, created, note) VALUES(?1, ?2, ?3)",
-                           rusqlite::params![hash(&token), now, note]);
+        let _ = db.execute("INSERT INTO enroll_tokens(hash, created, note, budget) VALUES(?1, ?2, ?3, ?4)",
+                           rusqlite::params![hash(&token), now, note, budget.clamp(1, 1000)]);
         token
     }
 
@@ -150,8 +174,8 @@ impl Store {
         let db = self.db.lock().unwrap();
         db.execute(
             "UPDATE enroll_tokens SET used_count = used_count + 1, used_at = ?1 \
-             WHERE hash = ?2 AND revoked = 0 AND used_count < ?3",
-            rusqlite::params![now, hash(token), TOKEN_BUDGET])
+             WHERE hash = ?2 AND revoked = 0 AND used_count < budget",
+            rusqlite::params![now, hash(token)])
             .map(|n| n > 0).unwrap_or(false)
     }
 
@@ -163,11 +187,11 @@ impl Store {
 
     pub fn list_enroll_tokens(&self) -> Vec<EnrollToken> {
         let db = self.db.lock().unwrap();
-        let Ok(mut rows) = db.prepare("SELECT hash, created, revoked, note, used_at, used_count FROM enroll_tokens ORDER BY created DESC") else { return vec![] };
+        let Ok(mut rows) = db.prepare("SELECT hash, created, revoked, note, used_at, used_count, budget FROM enroll_tokens ORDER BY created DESC") else { return vec![] };
         let Ok(iter) = rows.query_map([], |r| {
             Ok(EnrollToken {
                 hash: r.get(0)?, created: r.get(1)?, revoked: r.get::<_, i64>(2)? != 0,
-                note: r.get(3)?, used_at: r.get(4)?, used_count: r.get(5)?,
+                note: r.get(3)?, used_at: r.get(4)?, used_count: r.get(5)?, budget: r.get(6)?,
             })
         }) else { return vec![] };
         iter.flatten().collect()
@@ -202,7 +226,8 @@ impl Store {
     }
 
     /// ('ok', id, secret) | ('tripped', -, -) when the daily cap is hit.
-    /// the 6th new device in 24h pauses new-device creation until lifted.
+    /// the cap is the admin's own number; going over it pauses
+    /// new-device creation until lifted or the day rolls over
     pub fn register_agent_device(&self, now: f64, hostname: &str, platform: &str,
                                  os_name: &str, agent_version: &str) -> Result<(String, String), ()> {
         let db = self.db.lock().unwrap();
@@ -217,7 +242,7 @@ impl Store {
         let since = (now - 86400.0).max(resumed);
         let count: i64 = db.query_row("SELECT COUNT(*) FROM devices WHERE first_seen > ?1", [since], |r| r.get(0))
             .unwrap_or(0);
-        if count >= NEW_DEVICES_PER_DAY {
+        if count >= self.new_devices_cap(&db) {
             self.set_meta(&db, "new_devices_paused_at", Some(now));
             return Err(());
         }
@@ -352,6 +377,8 @@ pub struct EnrollToken {
     /// when its last machine enrolled
     pub used_at: Option<f64>,
     pub used_count: i64,
+    /// how many machines this mint may enroll, the admin's number
+    pub budget: i64,
 }
 
 #[cfg(test)]
@@ -365,7 +392,7 @@ mod tests {
     #[test]
     fn enroll_tokens_hash_at_rest() {
         let s = store();
-        let raw = s.mint_enroll_token(100.0, "test");
+        let raw = s.mint_enroll_token(100.0, "test", TOKEN_BUDGET);
         assert!(s.enroll_token_ok(&raw));
         assert!(!s.enroll_token_ok("nope"));
         let hash_of = hash(&raw);
@@ -376,7 +403,7 @@ mod tests {
     #[test]
     fn an_enroll_token_carries_a_budget() {
         let s = store();
-        let raw = s.mint_enroll_token(100.0, "for the family");
+        let raw = s.mint_enroll_token(100.0, "for the family", TOKEN_BUDGET);
         // five machines on one mint, each spend atomic
         for i in 0..TOKEN_BUDGET {
             assert!(s.enroll_token_ok(&raw));
@@ -388,13 +415,38 @@ mod tests {
         // the page shows the tally and the last use
         let tokens = s.list_enroll_tokens();
         assert_eq!(tokens.len(), 1);
-        assert_eq!((tokens[0].note.as_str(), tokens[0].used_count), ("for the family", TOKEN_BUDGET));
+        assert_eq!((tokens[0].note.as_str(), tokens[0].used_count, tokens[0].budget),
+                   ("for the family", TOKEN_BUDGET, TOKEN_BUDGET));
         assert_eq!(tokens[0].used_at, Some(101.0 + TOKEN_BUDGET as f64 - 1.0));
+        // the admin's own number at mint time: a two-machine token
+        let two = s.mint_enroll_token(150.0, "the laptop pair", 2);
+        assert!(s.use_enroll_token(&two, 151.0));
+        assert!(s.use_enroll_token(&two, 152.0));
+        assert!(!s.enroll_token_ok(&two));
         // a refused enroll never spends: a fresh mint stays fresh
-        let fresh = s.mint_enroll_token(300.0, "");
+        let fresh = s.mint_enroll_token(300.0, "", TOKEN_BUDGET);
         assert!(!s.enroll_token_ok("wrong"));
         assert!(s.enroll_token_ok(&fresh));
         assert_eq!(s.list_enroll_tokens()[0].used_count, 0);
+    }
+
+    #[test]
+    fn the_admin_sets_the_daily_cap() {
+        let s = store();
+        assert_eq!(s.daily_new_devices_cap(), NEW_DEVICES_PER_DAY);
+        s.set_new_devices_cap(2);
+        s.register_agent_device(100.0, "h0", "mac", "macOS", "0.1").unwrap();
+        s.register_agent_device(101.0, "h1", "mac", "macOS", "0.1").unwrap();
+        // the third trips the admin's own number
+        assert!(s.register_agent_device(102.0, "h2", "mac", "macOS", "0.1").is_err());
+        s.resume_new_devices(103.0);
+        // zero locks new machines out entirely
+        s.set_new_devices_cap(0);
+        assert!(s.register_agent_device(104.0, "h2", "mac", "macOS", "0.1").is_err());
+        // and raising it admits again after the trip is lifted
+        s.set_new_devices_cap(3);
+        s.resume_new_devices(105.0);
+        s.register_agent_device(106.0, "h2", "mac", "macOS", "0.1").unwrap();
     }
 
     #[test]

@@ -63,6 +63,7 @@ fn main() {
         .route("/tokens/{hash}/revoke", post(web::revoke_token))
         .route("/devices/{id}/group", post(web::set_device_group))
         .route("/devices/resume", post(web::resume_new_devices))
+        .route("/devices/cap", post(web::set_new_devices_cap))
         .route("/api/enroll", post(api::enroll))
         .route("/api/checkin", post(api::checkin))
         .with_state(app);

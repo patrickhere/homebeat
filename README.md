@@ -23,11 +23,11 @@ very early days. what exists today:
 - the server: token-gated enroll, device-auth check-ins, traffic-light
   flags computed server-side, an admin page for devices and enroll tokens
   where each computer can be sorted into a named group (family, friends,
-  servers) and ungrouped machines list first, enroll tokens that each
-  carry a five-machine budget, a daily new-device cap with an admin lift
-  on the tokens page, sqlite storage. run it with `HOMEBEAT_LISTEN`,
-  `HOMEBEAT_DB`, `HOMEBEAT_ADMIN_PASSWORD`, optional `HOMEBEAT_NTFY` for
-  state-change pings
+  servers) and ungrouped machines list first, enroll tokens whose
+  machine budget the admin sets at mint time, a daily new-device limit
+  the admin sets and lifts on the tokens page, sqlite storage. run it
+  with `HOMEBEAT_LISTEN`, `HOMEBEAT_DB`, `HOMEBEAT_ADMIN_PASSWORD`,
+  optional `HOMEBEAT_NTFY` for state-change pings
 - `schema/agent-v1.json`: the check-in contract both the agent and any
   server implementation speak
 - a per-platform state dir (mac: `/Library/Application Support/homebeat`,

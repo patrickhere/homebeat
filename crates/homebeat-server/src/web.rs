@@ -117,12 +117,15 @@ pub async fn tokens(State(app): State<App>, headers: HeaderMap) -> Response {
 
 /// POST /tokens - mint; the raw token is shown exactly once. a browser
 /// gets the page; anything asking for json (a script, the round-2 lab run)
-/// gets the token alone.
-pub async fn mint_token(State(app): State<App>, headers: HeaderMap) -> Response {
+/// gets the token alone. the optional `machines` field is the admin's own
+/// budget for this mint - a bare post keeps the built-in default
+pub async fn mint_token(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     if let Some(r) = require_admin(&app, &headers) {
         return r;
     }
-    let raw = app.store.mint_enroll_token(api::now_epoch(), "");
+    let raw_body = String::from_utf8_lossy(&body).to_string();
+    let budget = form_value(&raw_body, "machines").parse::<i64>().unwrap_or(store::TOKEN_BUDGET);
+    let raw = app.store.mint_enroll_token(api::now_epoch(), "", budget);
     let wants_json = headers.get(axum::http::header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"));
@@ -146,22 +149,26 @@ fn tokens_page(app: &App, fresh: Option<&str>, _error: &str) -> Response {
         r#"<p class="fresh">new token (shown once, copy it now):<br><code>{}</code></p>"#, esc(t)))
         .unwrap_or_default();
     let now = api::now_epoch();
-    // the daily tripwire, with its one-click lift when it has tripped
-    let cap = store::NEW_DEVICES_PER_DAY;
+    // the daily tripwire: the admin's own number, with a one-click lift
+    // when it has tripped
+    let cap = app.store.daily_new_devices_cap();
     let today = app.store.new_devices_today(now);
+    let cap_form = format!(
+        r#"<form method="post" action="/devices/cap"><input name="cap" value="{cap}" type="number" min="0" max="1000"><button>set</button></form>"#);
     let window = if app.store.new_devices_paused(now) {
         format!(
-            r#"<p class="fresh">new computers are paused today: {today} in the last day and the cap is {cap}.
-               <form method="post" action="/devices/resume"><button>let new computers in</button></form></p>"#)
+            r#"<p class="fresh">new computers are paused today: {today} in the last day and the limit is {cap}.
+               <form method="post" action="/devices/resume"><button>let new computers in</button></form></p>
+               <p>daily limit for new computers: {cap_form}</p>"#)
     } else {
-        format!(r#"<p>new computers in the last day: {today} of {cap}</p>"#)
+        format!(r#"<p>new computers in the last day: {today}. daily limit: {cap_form}</p>"#)
     };
     let mut rows = String::new();
     for t in app.store.list_enroll_tokens() {
         let status = if t.revoked { "revoked".into() }
-            else if t.used_count >= store::TOKEN_BUDGET { "spent".into() }
+            else if t.used_count >= t.budget { "spent".into() }
             else if t.used_count == 0 { "active".into() }
-            else { format!("active ({}/{})", t.used_count, store::TOKEN_BUDGET) };
+            else { format!("active ({}/{})", t.used_count, t.budget) };
         let revoke = if t.revoked { String::new() } else { format!(
             r#"<form method="post" action="/tokens/{}/revoke"><button>revoke</button></form>"#, esc(&t.hash)) };
         rows.push_str(&format!(
@@ -170,11 +177,11 @@ fn tokens_page(app: &App, fresh: Option<&str>, _error: &str) -> Response {
     }
     page("enroll tokens", &format!(r#"
         {fresh_html}
-        <form method="post" action="/tokens"><button>mint a new token</button></form>
+        <form method="post" action="/tokens"><input name="machines" value="{}" type="number" min="1" max="1000"> machines allowed <button>mint a new token</button></form>
         {window}
         <table><thead><tr><th>token</th><th>created</th><th>status</th><th>note</th><th></th></tr></thead>
         <tbody>{rows}</tbody></table>
-        <p><a href="/">back to computers</a></p>"#)).into_response()
+        <p><a href="/">back to computers</a></p>"#, store::TOKEN_BUDGET)).into_response()
 }
 
 /// POST /devices/resume - the admin's lift for a tripped daily cap: the
@@ -184,6 +191,19 @@ pub async fn resume_new_devices(State(app): State<App>, headers: HeaderMap) -> R
         return r;
     }
     app.store.resume_new_devices(api::now_epoch());
+    Redirect::to("/tokens").into_response()
+}
+
+/// POST /devices/cap - set the daily new-computer limit. zero locks new
+/// machines out entirely; the store clamps the rest
+pub async fn set_new_devices_cap(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let raw = String::from_utf8_lossy(&body).to_string();
+    if let Some(cap) = form_value(&raw, "cap").parse::<i64>().ok() {
+        app.store.set_new_devices_cap(cap);
+    }
     Redirect::to("/tokens").into_response()
 }
 
