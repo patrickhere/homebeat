@@ -33,10 +33,7 @@ fn main() -> ExitCode {
         Some("daemon") => daemon(),
         Some("install") => install(),
         Some("uninstall") => uninstall(),
-        Some("update") => {
-            eprintln!("homebeat update: signed updates land with the release pipeline");
-            ExitCode::from(2)
-        }
+        Some("update") => update(),
         Some(other) => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
             ExitCode::from(2)
@@ -130,6 +127,8 @@ fn daemon() -> ExitCode {
         .map(|v| v.clamp(2, 86400));
     let mut interval = pinned.unwrap_or(900);
     let mut cache = homebeat_core::collect::Cache::default();
+    // self-update: checked once a day, never blocking a check-in for long
+    let mut last_update_check = std::time::Instant::now();
     eprintln!("homebeat daemon: checking in to {}", config.server_url);
     loop {
         let body = homebeat_core::collect::checkin_body_with(&mut cache);
@@ -144,11 +143,55 @@ fn daemon() -> ExitCode {
             }
             Err(e) => eprintln!("check-in failed: {e}"),
         }
+        if last_update_check.elapsed() >= std::time::Duration::from_secs(24 * 3600) {
+            last_update_check = std::time::Instant::now();
+            let url = env::var("HOMEBEAT_MANIFEST_URL")
+                .unwrap_or_else(|_| homebeat_core::update::MANIFEST_URL.into());
+            if let Ok(homebeat_core::update::Update::Available { version, url: artifact, sha256 }) =
+                   homebeat_core::update::check(&url, homebeat_core::VERSION) {
+                if let Ok(bytes) = homebeat_core::update::download(&artifact, &sha256) {
+                    if homebeat_core::update::install(&bytes).is_ok() {
+                        eprintln!("updated to {version}; restarting into it");
+                        // keepalive services restart us into the new binary
+                        return ExitCode::SUCCESS;
+                    }
+                }
+            }
+        }
         // a little jitter so a family of machines doesn't thunder at once
         let spread = interval / 5;
         let wobble = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         std::thread::sleep(std::time::Duration::from_secs(interval + (wobble as u64) % spread.max(1)));
+    }
+}
+
+/// look for a signed update, verify it, put it in place. run by hand or by
+/// the daemon once a day; the service restart does the actual swap-in.
+fn update() -> ExitCode {
+    let url = env::var("HOMEBEAT_MANIFEST_URL")
+        .unwrap_or_else(|_| homebeat_core::update::MANIFEST_URL.into());
+    let current = homebeat_core::VERSION;
+    match homebeat_core::update::check(&url, current) {
+        Ok(homebeat_core::update::Update::None { latest }) => {
+            println!("up to date. latest available: {latest}");
+            ExitCode::SUCCESS
+        }
+        Ok(homebeat_core::update::Update::Available { version, url: artifact, sha256 }) => {
+            let bytes = match homebeat_core::update::download(&artifact, &sha256) {
+                Ok(b) => b,
+                Err(e) => return fail(format!("update to {version} failed: {e}")),
+            };
+            match homebeat_core::update::install(&bytes) {
+                Ok(path) => {
+                    println!("updated to {version}. the new binary sits at {path}; \
+                              a restart (or the service doing it for you) runs it");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("update to {version} failed: {e}")),
+            }
+        }
+        Err(e) => fail(e),
     }
 }
 

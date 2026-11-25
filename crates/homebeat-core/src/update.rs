@@ -1,0 +1,255 @@
+use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::ed25519::signature::Verifier;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// signed self-updates. the manifest travels with each release, signature
+/// gated rather than secret: anyone can host or read it, and only the
+/// release key's signature makes the agent act on it.
+pub const MANIFEST_URL: &str =
+    "https://github.com/patrickhere/homebeat/releases/latest/download/manifest.json";
+
+/// the release public key, baked in at build time from the environment.
+/// release builds pass HOMEBEAT_UPDATE_PUBKEY=<hex>; without it the binary
+/// is honest about not self-updating rather than pretending.
+pub fn pinned_pubkey() -> Option<VerifyingKey> {
+    let hex = option_env!("HOMEBEAT_UPDATE_PUBKEY")?;
+    let bytes = hex_to_bytes(hex)?;
+    let arr: [u8; 32] = match bytes.try_into() {
+        Ok(a) => a,
+        Err(_) => return None,
+    };
+    VerifyingKey::from_bytes(&arr).ok()
+}
+
+/// this binary's target triple, the way releases name their artifacts
+pub fn target_triple() -> &'static str {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    return "aarch64-apple-darwin";
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    return "x86_64-apple-darwin";
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    return "x86_64-unknown-linux-musl";
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    return "x86_64-pc-windows-msvc";
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(target_arch = "x86_64", target_os = "macos"),
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "x86_64", target_os = "windows"),
+    )))]
+    return "unknown";
+}
+
+/// is `other` a newer dotted version than `mine`? simple numeric compare;
+/// anything unparseable is not newer.
+pub fn is_newer(mine: &str, other: &str) -> bool {
+    let nums = |v: &str| -> Option<Vec<u64>> {
+        v.trim_start_matches('v').split('.').map(|p| p.trim().parse().ok()).collect()
+    };
+    match (nums(mine), nums(other)) {
+        (Some(a), Some(b)) => a < b,
+        _ => false,
+    }
+}
+
+/// what the agent does about an update
+pub enum Update {
+    None { latest: String },
+    Available { version: String, url: String, sha256: String },
+}
+
+/// fetch + verify the manifest. no download yet: the decision comes back
+/// and the caller (person or daemon) chooses.
+pub fn check(manifest_url: &str, current: &str) -> Result<Update, String> {
+    let Some(key) = pinned_pubkey() else {
+        return Err("this build has no release key pinned, so it cannot self-update. \
+                    reinstall from a release to get updatable builds".into());
+    };
+    let body = http_get(manifest_url).ok_or("could not reach the manifest")?;
+    let text = String::from_utf8_lossy(&body).to_string();
+    verify_manifest(&text, &key, current)
+}
+
+/// testable core: a manifest text -> a decision. a bad signature, a bad
+/// shape or a missing key all refuse rather than act.
+pub fn verify_manifest(text: &str, key: &VerifyingKey, current: &str) -> Result<Update, String> {
+    let mut data: Value = serde_json::from_str(text)
+        .map_err(|e| format!("manifest is not json: {e}"))?;
+    let sig_hex = data.get("sig").and_then(Value::as_str)
+        .filter(|s| !s.is_empty()).ok_or("manifest has no signature")?
+        .to_string();
+    let sig_bytes = hex_to_bytes(&sig_hex).ok_or("signature is not hex")?;
+    let arr: [u8; 64] = sig_bytes.try_into().map_err(|_| "signature is the wrong length")?;
+    let sig = Signature::from_bytes(&arr);
+    // the signature covers the manifest minus the sig field itself; serde's
+    // alphabetical key order makes the round trip canonical
+    data.as_object_mut().ok_or("manifest is not an object")?.remove("sig");
+    let canonical = data.to_string();
+    key.verify(canonical.as_bytes(), &sig).map_err(|_| "bad signature".to_string())?;
+    let version = data.get("version").and_then(Value::as_str)
+        .ok_or("manifest has no version")?.to_string();
+    if !is_newer(current, &version) {
+        return Ok(Update::None { latest: version });
+    }
+    let triple = target_triple();
+    let artifact = data.get("artifacts").and_then(Value::as_array)
+        .and_then(|a| a.iter().find(|x| x.get("target").and_then(Value::as_str) == Some(triple)))
+        .ok_or(format!("no artifact for {triple} in the manifest"))?;
+    Ok(Update::Available {
+        version,
+        url: artifact.get("url").and_then(Value::as_str)
+            .ok_or("artifact has no url")?.to_string(),
+        sha256: artifact.get("sha256").and_then(Value::as_str)
+            .ok_or("artifact has no sha256")?.to_string(),
+    })
+}
+
+/// download the update and verify its hash before anything touches disk
+pub fn download(url: &str, want_sha256: &str) -> Result<Vec<u8>, String> {
+    let bytes = http_get(url).ok_or("could not download the update")?;
+    if !sha256_str(&bytes).eq_ignore_ascii_case(want_sha256) {
+        return Err("the download did not match the manifest's checksum".into());
+    }
+    Ok(bytes)
+}
+
+/// put the verified binary where this one lives. unix renames over the
+/// running file and the caller exits so the service restarts into it;
+/// windows cannot replace a running exe, so the new one parks beside it
+/// and a one-shot boot task moves it into place.
+pub fn install(new_bytes: &[u8]) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("could not find my own path: {e}"))?;
+    #[cfg(unix)]
+    {
+        let staged = exe.with_file_name(format!("{}-new", exe.file_name()
+            .and_then(|n| n.to_str()).unwrap_or("homebeat")));
+        std::fs::write(&staged, new_bytes).map_err(|e| format!("could not stage the update: {e}"))?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+        std::fs::rename(&staged, &exe).map_err(|e| format!("could not move the update into place: {e}"))?;
+        Ok(exe.to_string_lossy().to_string())
+    }
+    #[cfg(windows)]
+    {
+        let staged = exe.with_file_name("homebeat-new.exe");
+        std::fs::write(&staged, new_bytes).map_err(|e| format!("could not stage the update: {e}"))?;
+        Ok(staged.to_string_lossy().to_string())
+    }
+}
+
+fn http_get(url: &str) -> Option<Vec<u8>> {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder().http_status_as_error(true).build());
+    let mut resp = agent.get(url).call().ok()?;
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    resp.body_mut().as_reader().take(256 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+pub fn sha256_str(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex_str(&h.finalize())
+}
+
+fn hex_str(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::ed25519::signature::Signer;
+    use serde_json::json;
+
+    fn fresh_key() -> SigningKey {
+        SigningKey::generate(&mut getrandom::rand_core::UnwrapErr(getrandom::SysRng))
+    }
+
+    fn signed_manifest(version: &str, triple: &str, key: &SigningKey) -> String {
+        let mut manifest = json!({
+            "version": version,
+            "artifacts": [{
+                "target": triple,
+                "url": format!("https://example.com/homebeat-{triple}"),
+                "sha256": "aa".repeat(32),
+            }],
+        });
+        let sig = key.sign(manifest.to_string().as_bytes());
+        manifest["sig"] = Value::String(hex_str(&sig.to_bytes()));
+        manifest.to_string()
+    }
+
+    #[test]
+    fn a_signed_newer_version_is_available() {
+        let key = fresh_key();
+        let manifest = signed_manifest("99.0.0", target_triple(), &key);
+        match verify_manifest(&manifest, &key.verifying_key(), "0.1.0").unwrap() {
+            Update::Available { version, url, sha256 } => {
+                assert_eq!(version, "99.0.0");
+                assert!(url.contains(target_triple()));
+                assert_eq!(sha256.len(), 64);
+            }
+            _ => panic!("expected an available update"),
+        }
+    }
+
+    #[test]
+    fn the_same_version_means_none() {
+        let key = fresh_key();
+        let manifest = signed_manifest("0.1.0", target_triple(), &key);
+        match verify_manifest(&manifest, &key.verifying_key(), "0.1.0").unwrap() {
+            Update::None { latest } => assert_eq!(latest, "0.1.0"),
+            _ => panic!("expected none"),
+        }
+    }
+
+    #[test]
+    fn a_forged_or_tampered_manifest_is_refused() {
+        let key = fresh_key();
+        // forged: a different key signed it
+        let other = fresh_key();
+        let forged = signed_manifest("99.0.0", target_triple(), &other);
+        assert!(verify_manifest(&forged, &key.verifying_key(), "0.1.0").is_err());
+        // tampered: the body changed after signing
+        let mut data: Value = serde_json::from_str(
+            &signed_manifest("99.0.0", target_triple(), &key)).unwrap();
+        data["version"] = Value::String("99.9.9".into());
+        assert!(verify_manifest(&data.to_string(), &key.verifying_key(), "0.1.0").is_err());
+        // unsigned: no sig at all
+        let bare = json!({"version": "99.0.0", "artifacts": []}).to_string();
+        assert!(verify_manifest(&bare, &key.verifying_key(), "0.1.0").is_err());
+    }
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(is_newer("0.1.0", "0.2.0"));
+        assert!(is_newer("0.9.0", "0.10.0"));
+        assert!(is_newer("0.1.0", "v1.0.0"));
+        assert!(!is_newer("0.2.0", "0.1.9"));
+        assert!(!is_newer("0.1.0", "not-a-version"));
+        assert!(!is_newer("0.1.0", "0.1.0"));
+    }
+
+    #[test]
+    fn checksums_are_real_sha256() {
+        // sha256 of "abc", the classic test vector
+        assert_eq!(sha256_str(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+}
