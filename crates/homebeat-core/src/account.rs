@@ -1,18 +1,56 @@
 use serde_json::{json, Value};
 use std::process::Command;
 
-/// who is logged in and whether they can administer the machine.
-/// `id` behaves the same on mac and linux, so one collector serves both;
-/// windows has no `id`, so it reports nothing rather than empty strings.
+/// who is logged in and whether they can administer the machine. the agent
+/// runs as a system service, so "who am i" would answer root; the family
+/// member is whoever owns the console (mac: /dev/console, linux: `who`).
+/// `id` itself works the same on both platforms.
 pub fn collect() -> Value {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let user = capture(|| Command::new("id").arg("-un").output());
-        let groups = capture(|| Command::new("id").args(["-Gn"]).output());
+        let user = console_user().unwrap_or_default();
+        let groups = capture(|| Command::new("id").args(["-Gn", &user]).output());
         parse(&user, &groups)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     Value::Null
+}
+
+/// the person sitting at the machine, or none if nobody is logged in
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn console_user() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let name = capture(|| Command::new("stat").args(["-f", "%Su", "/dev/console"]).output());
+        valid_name(name)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let who = capture(|| Command::new("who").output());
+        console_from_who(&who)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn valid_name(name: String) -> Option<String> {
+    if name.is_empty() || name == "root" { None } else { Some(name) }
+}
+
+/// testable: the `who` lines a linux box prints. the graphical session is
+/// the one on :0 (or the console); headless boxes answer none and the
+/// collector reports no account rather than the service's root.
+#[cfg(target_os = "linux")]
+fn console_from_who(who: &str) -> Option<String> {
+    for line in who.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 2 && (cols[1] == ":0" || cols[1] == "console" || cols[1].starts_with(":0")) {
+            let name = cols[0];
+            if !name.is_empty() && name != "root" {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// testable core: a user name and a space-separated group list
@@ -59,5 +97,36 @@ mod tests {
     fn linux_admin_groups_count() {
         assert_eq!(parse("pat", "pat wheel sudo")["is_admin"], true);
         assert_eq!(parse("pat", "pat dialout")["is_admin"], false);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn root_console_means_nobody_is_logged_in() {
+        assert_eq!(valid_name("root".into()), None);
+        assert_eq!(valid_name("".into()), None);
+        assert_eq!(valid_name("patrick".into()), Some("patrick".into()));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn the_graphical_session_user_wins() {
+        let who = "patrick :0           2026-11-25 07:00 (:0)\n\
+                   sshd    ?             2026-11-25 06:58\n";
+        assert_eq!(console_from_who(who), Some("patrick".into()));
+    }
+
+    #[test]
+    fn headless_boxes_answer_none() {
+        assert_eq!(console_from_who("sshd ? 2026-11-25 06:58"), None);
+        assert_eq!(console_from_who(""), None);
+    }
+
+    #[test]
+    fn root_at_the_console_is_not_the_answer() {
+        assert_eq!(console_from_who("root console 2026-11-25 06:00"), None);
     }
 }

@@ -1,12 +1,50 @@
 use serde_json::{json, Value};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// the first collectors: what every platform can answer with plain posix
-/// tools. the one-shot checkup scripts already prove these commands out.
-/// the rest of the schema (battery, security, updates, backup, account)
-/// stays null until each collector lands with fixtures.
+/// how long each category's facts stay fresh. the cheap trio (os, uptime,
+/// account) is always collected; anything that spawns system_profiler,
+/// tmutil or softwareupdate keeps its last answer for its window so a
+/// 15-minute check-in stays cheap. the updates window is a day because
+/// `softwareupdate -l` talks to apple and can take 30s+.
+pub const DISKS_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub const BATTERY_EVERY: Duration = Duration::from_secs(3600);
+pub const SECURITY_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub const UPDATES_EVERY: Duration = Duration::from_secs(24 * 3600);
+pub const BACKUP_EVERY: Duration = Duration::from_secs(3600);
+
+/// last-known values per category, reused until their window expires.
+/// lives in the daemon process: a restart collects everything once, which
+/// is exactly what a restarted machine should do anyway.
+#[derive(Default)]
+pub struct Cache {
+    disks: Option<(Instant, Value)>,
+    battery: Option<(Instant, Value)>,
+    security: Option<(Instant, Value)>,
+    updates: Option<(Instant, Value)>,
+    backup: Option<(Instant, Value)>,
+}
+
+fn slot(slot: &mut Option<(Instant, Value)>, every: Duration, collect: impl FnOnce() -> Value) -> Value {
+    if let Some((at, v)) = slot {
+        if at.elapsed() < every {
+            return v.clone();
+        }
+    }
+    let v = collect();
+    *slot = Some((Instant::now(), v.clone()));
+    v
+}
+
+/// the full check-in body. a fresh cache (or none) collects everything,
+/// which is what `homebeat check` and a just-started daemon do.
 pub fn checkin_body() -> Value {
+    checkin_body_with(&mut Cache::default())
+}
+
+/// the check-in body over a long-lived cache: fresh cheap facts, cached
+/// expensive ones.
+pub fn checkin_body_with(cache: &mut Cache) -> Value {
     json!({
         "schema": 1,
         "collected_at": iso_now(),
@@ -15,11 +53,11 @@ pub fn checkin_body() -> Value {
         "account": crate::account::collect(),
         "uptime_seconds": uptime(),
         "os": os(),
-        "disks": disks(),
-        "battery": crate::battery::collect(),
-        "security": crate::security::collect(),
-        "updates": crate::updates::collect(),
-        "backup": crate::backup::collect(),
+        "disks": slot(&mut cache.disks, DISKS_EVERY, disks),
+        "battery": slot(&mut cache.battery, BATTERY_EVERY, crate::battery::collect),
+        "security": slot(&mut cache.security, SECURITY_EVERY, crate::security::collect),
+        "updates": slot(&mut cache.updates, UPDATES_EVERY, crate::updates::collect),
+        "backup": slot(&mut cache.backup, BACKUP_EVERY, crate::backup::collect),
     })
 }
 
@@ -298,6 +336,28 @@ mod tests {
             assert_eq!(body["security"]["av_name"], "xprotect");
             assert!(body["updates"]["pending"].is_array());
             assert!(body["backup"].get("kind").is_some());
+        }
+    }
+
+    #[test]
+    fn a_fresh_slot_collects_once_within_its_window() {
+        let mut s = None;
+        let mut calls = 0;
+        let v = slot(&mut s, Duration::MAX, || { calls += 1; json!({"n": calls}) });
+        assert_eq!(v["n"], 1);
+        let v2 = slot(&mut s, Duration::MAX, || { calls += 1; json!({"n": calls}) });
+        assert_eq!(v2["n"], 1); // the cached value, no second collection
+        let v3 = slot(&mut s, Duration::ZERO, || { calls += 1; json!({"n": calls}) });
+        assert_eq!(v3["n"], 2); // window expired (or zero): recollect
+    }
+
+    #[test]
+    fn a_brand_new_cache_collects_everything() {
+        let mut cache = Cache::default();
+        let body = checkin_body_with(&mut cache);
+        assert_eq!(body["schema"], 1);
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(body["account"].is_object());
         }
     }
 }
