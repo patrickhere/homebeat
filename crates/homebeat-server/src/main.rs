@@ -1,5 +1,7 @@
 mod api;
+mod auth;
 mod flags;
+mod notify;
 mod ratelimit;
 mod store;
 mod web;
@@ -14,24 +16,38 @@ struct App {
     rl: Arc<ratelimit::RateLimits>,
     admin_password: String,
     ntfy_url: Option<String>,
+    /// the oidc login for the admin panel, when the env configured one
+    auth: Arc<auth::Auth>,
     /// declared, not assumed: only with this does the server trust
     /// x-forwarded-for for rate limiting
     trust_proxy: bool,
 }
 
 impl App {
-    /// state-change ping: fire and forget, a dead ntfy never blocks a check-in
+    /// state-change ping: fire and forget, a dead channel never blocks
+    /// a check-in. the db channels come first; the env var stays as a
+    /// bootstrap so a fresh server pings before the admin has configured
+    /// anything in the dashboard
     fn notify(&self, title: &str, message: &str) {
-        let Some(url) = &self.ntfy_url else { return };
-        let body = serde_json::json!({ "title": title, "message": message, "tags": ["computer"] });
-        let url = url.clone();
-        std::thread::spawn(move || {
-            let agent = ureq::Agent::new_with_config(
-                ureq::Agent::config_builder().http_status_as_error(true).build());
-            if let Err(e) = agent.post(&url).send_json(&body) {
-                eprintln!("ntfy ping failed: {e}");
-            }
-        });
+        let mut targets: Vec<(String, String)> = self.store.list_channels().into_iter()
+            .map(|c| (c.kind, c.config))
+            .collect();
+        if let Some(url) = &self.ntfy_url {
+            targets.push(("ntfy".into(),
+                serde_json::json!({ "url": url }).to_string()));
+        }
+        if targets.is_empty() {
+            return;
+        }
+        for (kind, config) in targets {
+            let title = title.to_string();
+            let message = message.to_string();
+            std::thread::spawn(move || {
+                if let Err(e) = notify::send(&kind, &config, &title, &message) {
+                    eprintln!("channel {kind} ping failed: {e}");
+                }
+            });
+        }
     }
 }
 
@@ -40,6 +56,28 @@ fn main() {
     let db_path = std::env::var("HOMEBEAT_DB").unwrap_or_else(|_| "homebeat.db".into());
     let ntfy_url = std::env::var("HOMEBEAT_NTFY").ok().filter(|s| !s.is_empty());
     let trust_proxy = std::env::var("HOMEBEAT_TRUST_PROXY").map(|v| v == "1").unwrap_or(false);
+    // the admin panel's single sign-on: any oidc provider (pocket id,
+    // google, anything). all four vars or none - a half-configured
+    // provider is ignored with a note rather than half-working
+    let oidc_env = (
+        std::env::var("HOMEBEAT_OIDC_ISSUER").ok().filter(|s| !s.is_empty()),
+        std::env::var("HOMEBEAT_OIDC_CLIENT_ID").ok().filter(|s| !s.is_empty()),
+        std::env::var("HOMEBEAT_OIDC_CLIENT_SECRET").ok().filter(|s| !s.is_empty()),
+        std::env::var("HOMEBEAT_BASE_URL").ok().filter(|s| !s.is_empty()),
+    );
+    let oidc = match oidc_env {
+        (Some(issuer), Some(client_id), Some(client_secret), Some(base)) => Some(auth::Oidc {
+            issuer,
+            client_id,
+            client_secret,
+            redirect_url: format!("{}/callback", base.trim_end_matches('/')),
+        }),
+        (None, None, None, None) => None,
+        _ => {
+            eprintln!("oidc is half configured (needs issuer, client id, client secret and base url together), ignoring it");
+            None
+        }
+    };
     // no password configured: mint one at startup so self-host isn't locked out
     let admin_password = match std::env::var("HOMEBEAT_ADMIN_PASSWORD") {
         Ok(p) if !p.is_empty() => p,
@@ -55,15 +93,22 @@ fn main() {
         rl: Arc::new(ratelimit::RateLimits::default()),
         admin_password,
         ntfy_url,
+        auth: Arc::new(auth::Auth::new(oidc)),
         trust_proxy,
     };
     let router = Router::new()
         .route("/", get(web::index))
+        .route("/login", get(web::login))
+        .route("/callback", get(web::callback))
+        .route("/logout", get(web::logout))
         .route("/tokens", get(web::tokens).post(web::mint_token))
         .route("/tokens/{hash}/revoke", post(web::revoke_token))
         .route("/devices/{id}/group", post(web::set_device_group))
         .route("/devices/resume", post(web::resume_new_devices))
         .route("/devices/cap", post(web::set_new_devices_cap))
+        .route("/notifications", get(web::notifications).post(web::add_notification))
+        .route("/notifications/{id}/delete", post(web::delete_notification))
+        .route("/notifications/{id}/test", post(web::test_notification))
         .route("/api/enroll", post(api::enroll))
         .route("/api/checkin", post(api::checkin))
         .with_state(app);

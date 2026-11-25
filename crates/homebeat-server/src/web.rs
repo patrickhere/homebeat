@@ -1,4 +1,4 @@
-use crate::{api, store, App};
+use crate::{api, notify, store, App};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -39,7 +39,7 @@ pub async fn index(State(app): State<App>, headers: HeaderMap) -> Response {
         body.push_str("</tbody></table>");
     }
     page("computers", &format!(
-        "{body}<p><a href=\"/tokens\">enroll tokens</a></p>")).into_response()
+        "{body}<p><a href=\"/tokens\">enroll tokens</a> · <a href=\"/notifications\">notifications</a></p>")).into_response()
 }
 
 const TABLE_OPEN: &str = "<table><thead><tr><th>computer</th><th>platform</th><th>os</th>\
@@ -207,32 +207,194 @@ pub async fn set_new_devices_cap(State(app): State<App>, headers: HeaderMap, bod
     Redirect::to("/tokens").into_response()
 }
 
-/// basic auth against the configured password; none set means admin is closed
+/// the admin gate. a live session cookie counts first, then the basic
+/// password: a provider outage can never lock the admin out of their
+/// own server. a header that is present but wrong gets its 401 (a
+/// script deserves a real answer, not a redirect); only a request with
+/// nothing offered goes to the provider's login
 fn require_admin(app: &App, headers: &HeaderMap) -> Option<Response> {
-    let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
-        return Some(admin_challenge());
-    };
-    let encoded = auth.strip_prefix("Basic ")?;
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
-        return Some(admin_challenge());
-    };
-    let Ok(userpass) = String::from_utf8(decoded) else {
-        return Some(admin_challenge());
-    };
-    let Some((_user, pass)) = userpass.split_once(':') else {
-        return Some(admin_challenge());
-    };
-    if store::ct_eq(pass.as_bytes(), app.admin_password.as_bytes()) {
-        None
+    if let Some(cookie) = session_cookie(headers) {
+        if app.auth.session_ok(&cookie) {
+            return None;
+        }
+    }
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        // present but not a valid basic login: refuse. (the old version
+        // let any non-basic scheme straight through - "Bearer x" was
+        // admin. not again.)
+        let ok = auth.strip_prefix("Basic ")
+            .and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded).ok())
+            .and_then(|decoded| String::from_utf8(decoded).ok())
+            .and_then(|userpass| userpass.split_once(':').map(|(_, pass)| pass.to_string()))
+            .is_some_and(|pass| store::ct_eq(pass.as_bytes(), app.admin_password.as_bytes()));
+        return if ok { None } else { Some(admin_challenge()) };
+    }
+    if app.auth.oidc.is_some() {
+        Some(Redirect::to("/login").into_response())
     } else {
         Some(admin_challenge())
     }
+}
+
+/// the session cookie out of a Cookie header, if it is there
+fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|s| s.split(';'))
+        .filter_map(|part| part.trim().strip_prefix("hb_session="))
+        .filter(|v| !v.is_empty())
+        .next().map(|v| v.to_string())
+}
+
+/// GET /login - start the oidc flow: mint a state + pkce pair, then off
+/// to the provider. public on purpose: it is the door, it cannot be
+/// behind itself
+pub async fn login(State(app): State<App>) -> Response {
+    let auth = app.auth.clone();
+    match tokio::task::spawn_blocking(move || auth.login_redirect()).await {
+        Ok(Ok(url)) => Redirect::to(&url).into_response(),
+        _ => (StatusCode::BAD_GATEWAY,
+              "could not reach the login provider. the basic password still works").into_response(),
+    }
+}
+
+/// GET /callback - the provider's answer. the state must match a login
+/// this server started, then the code is spent and the session cookie
+/// is set. SameSite=Lax is the csrf guard for the form posts this
+/// session will be allowed to make
+pub async fn callback(State(app): State<App>, uri: axum::http::Uri) -> Response {
+    let Some(query) = uri.query() else {
+        return (StatusCode::BAD_REQUEST, "the login provider sent no answer").into_response();
+    };
+    let code = form_value(query, "code");
+    let state = form_value(query, "state");
+    if code.is_empty() || state.is_empty() {
+        return (StatusCode::BAD_REQUEST, "the login provider's answer was missing its code").into_response();
+    }
+    let auth = app.auth.clone();
+    let finished = tokio::task::spawn_blocking(move || auth.complete(&code, &state)).await
+        .unwrap_or_else(|_| Err("the login died mid-flight, start again".into()));
+    match finished {
+        Ok(session) => {
+            let mut r = Redirect::to("/").into_response();
+            r.headers_mut().insert(header::SET_COOKIE,
+                format!("hb_session={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+                        7 * 24 * 3600).parse().unwrap());
+            r
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
+/// GET /logout - drop the session, back to the door
+pub async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
+    if let Some(cookie) = session_cookie(&headers) {
+        app.auth.end_session(&cookie);
+    }
+    let mut r = Redirect::to("/").into_response();
+    r.headers_mut().insert(header::SET_COOKIE,
+        "hb_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".parse().unwrap());
+    r
 }
 
 fn admin_challenge() -> Response {
     (StatusCode::UNAUTHORIZED,
      [("WWW-Authenticate", r#"Basic realm="homebeat admin""#)],
      "password required").into_response()
+}
+
+/// GET /notifications - where the state-change pings go. channels live in
+/// the db, so wiring a phone is a dashboard form, not a server env edit
+pub async fn notifications(State(app): State<App>, headers: HeaderMap) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    notifications_page(&app, "")
+}
+
+/// POST /notifications - add one channel. the kind decides which fields
+/// matter; a missing field is named at send time, and the test button
+/// proves the wiring before a real event needs it
+pub async fn add_notification(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let raw = String::from_utf8_lossy(&body).to_string();
+    let kind = form_value(&raw, "kind");
+    if !notify::KINDS.contains(&kind.as_str()) {
+        return notifications_page(&app, "unknown channel kind. pick one from the list");
+    }
+    // keep only the fields this kind will read, so the stored config is
+    // exactly what the admin filled in
+    let mut cfg = serde_json::Map::new();
+    for key in ["url", "token", "user"] {
+        let v = form_value(&raw, key);
+        if !v.is_empty() {
+            cfg.insert(key.into(), serde_json::Value::String(v));
+        }
+    }
+    let config = serde_json::Value::Object(cfg).to_string();
+    let note = form_value(&raw, "note");
+    match app.store.add_channel(api::now_epoch(), &kind, &note, &config) {
+        Ok(_) => Redirect::to("/notifications").into_response(),
+        Err(e) => notifications_page(&app, &format!("could not save the channel: {e}")),
+    }
+}
+
+/// POST /notifications/{id}/delete
+pub async fn delete_notification(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let _ = app.store.delete_channel(id.parse::<i64>().unwrap_or(0));
+    Redirect::to("/notifications").into_response()
+}
+
+/// POST /notifications/{id}/test - synchronous on purpose: the admin
+/// sees whether the ping arrived, or exactly why it did not
+pub async fn test_notification(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let Some(c) = app.store.channel(id.parse::<i64>().unwrap_or(0)) else {
+        return notifications_page(&app, "that channel is already gone");
+    };
+    let (kind, config) = (c.kind.clone(), c.config.clone());
+    let result = tokio::task::spawn_blocking(move || {
+        notify::send(&kind, &config, "homebeat test ping", "if you can read this, the channel works")
+    }).await.unwrap_or_else(|_| Err("the ping died mid-flight".into()));
+    let flash = match result {
+        Ok(()) => format!(r#"<p class="fresh">test ping through {} ok.</p>"#, esc(&c.kind)),
+        Err(e) => format!(r#"<p class="fresh">test ping failed: {}</p>"#, esc(&e)),
+    };
+    notifications_page(&app, &flash)
+}
+
+fn notifications_page(app: &App, flash: &str) -> Response {
+    let now = api::now_epoch();
+    let flash_html = if flash.is_empty() { String::new() } else { format!(r#"<p class="fresh">{flash}</p>"#) };
+    let mut rows = String::new();
+    for c in app.store.list_channels() {
+        rows.push_str(&format!(
+            r#"<tr><td>{}</td><td>{}</td><td>{} old</td><td><form method="post" action="/notifications/{}/test"><button>send a test ping</button></form></td><td><form method="post" action="/notifications/{}/delete"><button>remove</button></form></td></tr>"#,
+            esc(&c.kind), esc(&c.note), age(now - c.created), c.id, c.id));
+    }
+    let kinds: String = notify::KINDS.iter()
+        .map(|k| format!(r#"<option value="{k}">{k}</option>"#)).collect();
+    let helps: String = notify::KINDS.iter()
+        .map(|k| format!("<li><strong>{}</strong>: {}</li>", k, notify::help(k))).collect();
+    page("notifications", &format!(r#"
+        {flash_html}
+        <table><thead><tr><th>kind</th><th>note</th><th>added</th><th></th><th></th></tr></thead>
+        <tbody>{rows}</tbody></table>
+        <form method="post" action="/notifications">
+          <select name="kind">{kinds}</select>
+          <input name="url" placeholder="url" maxlength="300">
+          <input name="token" placeholder="token / api key" maxlength="300">
+          <input name="user" placeholder="user / chat id" maxlength="300">
+          <input name="note" placeholder="a note for yourself" maxlength="60">
+          <button>add channel</button>
+        </form>
+        <ul>{helps}</ul>
+        <p><a href="/">back to computers</a></p>"#)).into_response()
 }
 
 fn age(secs: f64) -> String {
@@ -285,6 +447,7 @@ mod tests {
             rl: std::sync::Arc::new(RateLimits::default()),
             admin_password: "test".into(),
             ntfy_url: None,
+            auth: std::sync::Arc::new(crate::auth::Auth::new(None)),
             trust_proxy: false,
         };
         let router = Router::new()
@@ -361,5 +524,146 @@ mod tests {
         assert_eq!(form_value("group=caf%C3%A9", "group"), "café");
         assert_eq!(form_value("other=x", "group"), "");
         assert_eq!(form_value("group=100%25", "group"), "100%");
+    }
+
+    /// the full router, with the auth and notifications routes
+    fn app_with(oidc: Option<crate::auth::Oidc>)
+            -> (std::sync::Arc<Store>, std::sync::Arc<crate::auth::Auth>, Router) {
+        let store = std::sync::Arc::new(Store::open(":memory:").unwrap());
+        let auth = std::sync::Arc::new(crate::auth::Auth::new(oidc));
+        let app = App {
+            store: store.clone(),
+            rl: std::sync::Arc::new(RateLimits::default()),
+            admin_password: "test".into(),
+            ntfy_url: None,
+            auth: auth.clone(),
+            trust_proxy: false,
+        };
+        let router = Router::new()
+            .route("/", get(index))
+            .route("/login", get(login))
+            .route("/callback", get(callback))
+            .route("/logout", get(logout))
+            .route("/notifications", get(notifications).post(add_notification))
+            .route("/notifications/{id}/delete", post(delete_notification))
+            .route("/notifications/{id}/test", post(test_notification))
+            .with_state(app);
+        (store, auth, router)
+    }
+
+    fn bare(method: &str, uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut r = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        r.body(Body::empty()).unwrap()
+    }
+
+    /// the v0.1.0 bug, pinned: an authorization header that is not basic
+    /// is a refusal, never a free pass
+    #[tokio::test]
+    async fn a_non_basic_authorization_header_is_not_admin() {
+        let (_, _, router) = app_with(None);
+        for scheme in ["Bearer x", "Token y", "Basic"] {
+            let r = router.clone().oneshot(bare("GET", "/", &[("authorization", scheme)])).await.unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "scheme {scheme:?} slipped in");
+        }
+    }
+
+    #[tokio::test]
+    async fn with_oidc_a_browser_with_no_credentials_is_sent_to_the_login_page() {
+        let (_, _, router) = app_with(Some(crate::auth::Oidc {
+            issuer: "https://id.example".into(),
+            client_id: "homebeat".into(),
+            client_secret: "s".into(),
+            redirect_url: "https://beat.example/callback".into(),
+        }));
+        let r = router.clone().oneshot(bare("GET", "/", &[])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(r.headers().get("location").unwrap(), "/login");
+        // but a wrong basic password still gets its plain 401: scripts
+        // deserve a real answer, not a redirect
+        let r = router.clone().oneshot(bare("GET", "/",
+            &[("authorization", "Basic dGVzdDpub3Bl")])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_session_cookie_opens_the_admin_pages_and_logout_kills_it() {
+        let (_, auth, router) = app_with(None);
+        auth.plant_session("sess42");
+        let r = router.clone().oneshot(bare("GET", "/",
+            &[("cookie", "hb_session=sess42")])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // logout drops it and clears the cookie
+        let r = router.clone().oneshot(bare("GET", "/logout",
+            &[("cookie", "hb_session=sess42")])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(r.headers().get("set-cookie").unwrap().to_str().unwrap().contains("Max-Age=0"));
+        let r = router.clone().oneshot(bare("GET", "/",
+            &[("cookie", "hb_session=sess42")])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_callback_rejects_an_answer_nobody_started() {
+        let (_, _, router) = app_with(Some(crate::auth::Oidc {
+            issuer: "https://id.example".into(),
+            client_id: "homebeat".into(),
+            client_secret: "s".into(),
+            redirect_url: "https://beat.example/callback".into(),
+        }));
+        let r = router.clone().oneshot(bare("GET", "/callback?code=x&state=never-started", &[])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        let page = text(r).await;
+        assert!(page.contains("start again"), "page said: {page}");
+        // and no code at all is a 400
+        let r = router.clone().oneshot(bare("GET", "/callback?state=x", &[])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn channels_are_added_listed_and_removed_from_the_page() {
+        let (store, _, router) = app_with(None);
+        // gated like every admin page
+        let r = router.clone().oneshot(bare("GET", "/notifications", &[])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // add one, the way the dashboard form posts
+        let add = router.clone().oneshot(
+            Request::builder().method("POST").uri("/notifications")
+                .header("authorization", AUTH)
+                .body(Body::from("kind=ntfy&url=https://ntfy.sh/topic7&note=mom+phone"))
+                .unwrap()).await.unwrap();
+        assert_eq!(add.status(), StatusCode::SEE_OTHER);
+        let chans = store.list_channels();
+        assert_eq!(chans.len(), 1);
+        assert_eq!((chans[0].kind.as_str(), chans[0].note.as_str()), ("ntfy", "mom phone"));
+        assert_eq!(chans[0].config, r#"{"url":"https://ntfy.sh/topic7"}"#);
+        // the page shows it with a test button
+        let page = text(router.clone().oneshot(bare("GET", "/notifications",
+            &[("authorization", AUTH)])).await.unwrap()).await;
+        assert!(page.contains("mom phone"));
+        assert!(page.contains("/test"));
+        // an unknown kind is refused with the reason on the page
+        let bad = router.clone().oneshot(
+            Request::builder().method("POST").uri("/notifications")
+                .header("authorization", AUTH)
+                .body(Body::from("kind=sms&url=x")).unwrap()).await.unwrap();
+        let bad_page = text(bad).await;
+        assert!(bad_page.contains("unknown channel kind"), "page said: {bad_page}");
+        // remove it
+        let del = router.clone().oneshot(bare("POST", "/notifications/1/delete",
+            &[("authorization", AUTH)])).await.unwrap();
+        assert_eq!(del.status(), StatusCode::SEE_OTHER);
+        assert!(store.list_channels().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_missing_channel_answers_politely_on_the_test_button() {
+        let (_, _, router) = app_with(None);
+        let r = router.clone().oneshot(bare("POST", "/notifications/9/test",
+            &[("authorization", AUTH)])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(text(r).await.contains("already gone"));
     }
 }

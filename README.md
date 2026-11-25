@@ -27,7 +27,13 @@ very early days. what exists today:
   machine budget the admin sets at mint time, a daily new-device limit
   the admin sets and lifts on the tokens page, sqlite storage. run it
   with `HOMEBEAT_LISTEN`, `HOMEBEAT_DB`, `HOMEBEAT_ADMIN_PASSWORD`,
-  optional `HOMEBEAT_NTFY` for state-change pings
+  optional `HOMEBEAT_NTFY` for state-change pings. notification channels
+  (ntfy, gotify, pushover, telegram, discord, plain webhook) are set on the
+  dashboard's notifications page, with a test button per channel. for
+  single sign-on set `HOMEBEAT_OIDC_ISSUER`, `HOMEBEAT_OIDC_CLIENT_ID`,
+  `HOMEBEAT_OIDC_CLIENT_SECRET` and `HOMEBEAT_BASE_URL` together: the
+  panel then takes an oidc login (any provider) while the basic password
+  keeps working, so scripts and lockouts are both covered
 - `schema/agent-v1.json`: the check-in contract both the agent and any
   server implementation speak
 - a per-platform state dir (mac: `/Library/Application Support/homebeat`,

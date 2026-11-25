@@ -159,6 +159,7 @@ mod tests {
             rl: std::sync::Arc::new(RateLimits::default()),
             admin_password: "test".into(),
             ntfy_url: None,
+            auth: std::sync::Arc::new(crate::auth::Auth::new(None)),
             trust_proxy: false,
         };
         let router = Router::new()

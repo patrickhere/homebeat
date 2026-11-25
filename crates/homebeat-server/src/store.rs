@@ -77,6 +77,13 @@ CREATE TABLE IF NOT EXISTS checkin_daily (
   worst TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (device_id, day)
 );
+CREATE TABLE IF NOT EXISTS channels (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  config TEXT NOT NULL DEFAULT '{}',
+  created REAL NOT NULL
+);
 ";
 
 /// the built-in daily cap; the admin can set their own on the tokens page
@@ -353,6 +360,45 @@ impl Store {
         }) else { return vec![] };
         iter.flatten().collect()
     }
+
+    /// where state-change pings go. one row per target, so a family can
+    /// have a phone each; kind + a small config json, see notify.rs
+    pub fn add_channel(&self, now: f64, kind: &str, note: &str, config: &str) -> Result<i64, String> {
+        let db = self.db.lock().unwrap();
+        db.execute("INSERT INTO channels(kind, note, config, created) VALUES(?1, ?2, ?3, ?4)",
+                   rusqlite::params![kind, note.trim(), config, now])
+            .map_err(|e| e.to_string())?;
+        Ok(db.last_insert_rowid())
+    }
+
+    pub fn list_channels(&self) -> Vec<Channel> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut rows) = db.prepare("SELECT id, kind, note, config, created FROM channels") else { return vec![] };
+        let Ok(iter) = rows.query_map([], |r| {
+            Ok(Channel {
+                id: r.get(0)?, kind: r.get(1)?, note: r.get(2)?,
+                config: r.get(3)?, created: r.get(4)?,
+            })
+        }) else { return vec![] };
+        iter.flatten().collect()
+    }
+
+    /// delete one channel; false means it was already gone
+    pub fn delete_channel(&self, id: i64) -> bool {
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM channels WHERE id = ?1", [id])
+            .map(|n| n > 0).unwrap_or(false)
+    }
+
+    pub fn channel(&self, id: i64) -> Option<Channel> {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT id, kind, note, config, created FROM channels WHERE id = ?1", [id], |r| {
+            Ok(Channel {
+                id: r.get(0)?, kind: r.get(1)?, note: r.get(2)?,
+                config: r.get(3)?, created: r.get(4)?,
+            })
+        }).ok()
+    }
 }
 
 #[derive(Clone)]
@@ -366,6 +412,15 @@ pub struct Device {
     pub light: String,
     pub last_checkin: Option<f64>,
     pub group_name: String,
+}
+
+#[derive(Clone)]
+pub struct Channel {
+    pub id: i64,
+    pub kind: String,
+    pub note: String,
+    pub config: String,
+    pub created: f64,
 }
 
 #[derive(Clone)]
@@ -566,5 +621,21 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(raw, 0);
         assert_eq!((n, worst.as_str()), (5, "amber"));
+    }
+
+    #[test]
+    fn an_old_db_gains_the_channels_table_on_open() {
+        let path = std::env::temp_dir().join("hb-channels-migrate.db");
+        let _ = std::fs::remove_file(&path);
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        s.db.lock().unwrap().execute_batch("DROP TABLE channels").unwrap();
+        drop(s);
+        // the live server is exactly this: a db from before channels
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        s.add_channel(0.0, "ntfy", "mom's phone", r#"{"url":"https://ntfy.sh/x"}"#).unwrap();
+        assert_eq!(s.list_channels().len(), 1);
+        assert!(s.delete_channel(s.list_channels()[0].id));
+        assert!(s.list_channels().is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 }
