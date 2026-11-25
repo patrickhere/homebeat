@@ -510,9 +510,10 @@ mod linux_mount_tests {
 
     #[test]
     fn pseudo_mounts_and_subvolumes_sort_themselves_out() {
-        // round-2 shapes: debian's devtmpfs /dev and tmpfs /tmp, fedora's
-        // btrfs subvolumes of the one real device
-        let mounts = "/dev/sda1 / ext4 rw,relatime 0 0\n\
+        // round-2 shapes: debian's devtmpfs /dev and tmpfs /tmp (excluded
+        // by filesystem type), fedora's btrfs where /, /home and /var are
+        // subvolumes of one device (the first mount wins: /)
+        let mounts = "/dev/sda2 / btrfs rw,subvol=root 0 0\n\
                       devtmpfs /dev devtmpfs rw 0 0\n\
                       tmpfs /tmp tmpfs rw 0 0\n\
                       /dev/sda2 /home btrfs rw,subvol=/home 0 0\n\
@@ -521,14 +522,15 @@ mod linux_mount_tests {
                       /dev/sdb1 /mnt/backup ext4 rw 0 0\n";
         let m = real_mounts(mounts);
         let names: Vec<&str> = m.iter().map(|(x, _)| x.as_str()).collect();
-        assert_eq!(names, vec!["/", "/mnt/backup"]); // one ext4 root, one btrfs device
-        assert_eq!(m[0].1, "ext4");
+        assert_eq!(names, vec!["/", "/mnt/backup"]); // one btrfs device, one backup disk
+        assert_eq!(m[0].1, "btrfs");
     }
 
     #[test]
-    fn a_headless_root_only_box_reports_its_root() {
-        let m = real_mounts("/dev/vda1 / ext4 rw 0 0\n");
-        assert_eq!(m.len(), 1);
-        assert_eq!(m[0].0, "/");
+    fn a_second_real_disk_still_reports() {
+        // a plain ext4 root and a separate ext4 data disk
+        let m = real_mounts("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /data ext4 rw 0 0\n");
+        let names: Vec<&str> = m.iter().map(|(x, _)| x.as_str()).collect();
+        assert_eq!(names, vec!["/", "/data"]);
     }
 }

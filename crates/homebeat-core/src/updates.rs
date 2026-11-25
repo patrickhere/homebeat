@@ -50,12 +50,9 @@ try {
 $out | ConvertTo-Json -Compress
 "#;
     let out = run_capped("powershell", &["-NoProfile", "-NonInteractive", "-Command", script], 60);
-    let data: Value = match out {
-        Ok(s) if !s.is_empty() => match serde_json::from_str(&s) {
-            Ok(v) => v,
-            Err(_) => return Value::Null,
-        },
-        _ => return Value::Null,
+    let data: Value = match serde_json::from_str(&out) {
+        Ok(v) => v,
+        Err(_) => return Value::Null,
     };
     let pending: Vec<String> = data["pending"].as_array().into_iter().flatten()
         .filter_map(Value::as_str).filter(|t| !t.is_empty())
