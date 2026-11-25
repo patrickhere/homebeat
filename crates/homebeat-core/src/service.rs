@@ -36,7 +36,10 @@ r#"<?xml version="1.0" encoding="UTF-8"?>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>Crashed</key>
+        <true/>
+    </dict>
     <key>StandardOutPath</key>
     <string>{log_path}</string>
     <key>StandardErrorPath</key>
@@ -46,7 +49,9 @@ r#"<?xml version="1.0" encoding="UTF-8"?>
 "#)
 }
 
-/// the systemd unit: starts at boot, restarts if it dies
+/// the systemd unit: starts at boot, restarts a real crash, and gives up
+/// (instead of looping forever) when the daemon refuses to run - usually
+/// "not enrolled", which no amount of restarting fixes
 #[cfg(target_os = "linux")]
 pub fn unit() -> String {
     format!(
@@ -54,11 +59,13 @@ r#"[Unit]
 Description=homebeat agent
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 ExecStart={BIN} daemon
-Restart=always
-RestartSec=30
+Restart=on-failure
+RestartSec=60
 
 [Install]
 WantedBy=multi-user.target
@@ -93,7 +100,8 @@ mod tests {
         assert!(p.contains("<string>dev.homebeat.agent</string>"));
         assert!(p.contains("<string>/usr/local/bin/homebeat</string>"));
         assert!(p.contains("<string>daemon</string>"));
-        assert!(p.contains("<true/>")); // RunAtLoad and KeepAlive
+        assert!(p.contains("<true/>")); // RunAtLoad
+        assert!(p.contains("<key>Crashed</key>")); // restart on crash only
         assert!(p.contains("/tmp/hb.log"));
     }
 }
@@ -106,7 +114,8 @@ mod tests {
     fn the_unit_is_a_real_systemd_config() {
         let u = unit();
         assert!(u.contains("ExecStart=/usr/local/bin/homebeat daemon"));
-        assert!(u.contains("Restart=always"));
+        assert!(u.contains("Restart=on-failure"));
+        assert!(u.contains("StartLimitBurst=5")); // a permanent failure stops, not loops
         assert!(u.contains("WantedBy=multi-user.target"));
         assert!(u.contains("After=network-online.target"));
     }

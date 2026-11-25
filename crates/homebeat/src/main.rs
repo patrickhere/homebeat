@@ -54,6 +54,13 @@ fn enroll(args: &[String]) -> ExitCode {
         Ok(dir) => dir,
         Err(e) => return fail(e),
     };
+    // the server spends the token the moment it answers: prove the state
+    // dir is writable BEFORE the network call, or a non-root enroll burns
+    // the token and saves nothing
+    if let Err(e) = probe_writable(&dir) {
+        return fail(format!("{e}. the enroll token only works once, so nothing was \
+                             sent. run: sudo homebeat enroll {url} <token>"));
+    }
     match homebeat_core::client::enroll(url, token, homebeat_core::collect::enroll_body()) {
         Ok(out) => {
             let identity = homebeat_core::identity::Identity {
@@ -102,6 +109,16 @@ fn check() -> ExitCode {
 fn fail(e: String) -> ExitCode {
     eprintln!("homebeat: {e}");
     ExitCode::FAILURE
+}
+
+/// create the state dir and prove it takes a write, before anything
+/// irreversible happens
+fn probe_writable(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let probe = dir.join(".write-probe");
+    std::fs::write(&probe, b"").map_err(|e| format!("cannot write in {}: {e}", dir.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 /// the resident loop: collect, check in, sleep, repeat. the server tunes the
@@ -208,8 +225,15 @@ fn install() -> ExitCode {
         Err(e) => return fail(format!("could not find my own binary: {e}")),
     };
     let bin = homebeat_core::service::BIN;
+    // some distros (nixos) ship without /usr/local/bin: make it, then say
+    // which step failed if the copy still refuses
+    if let Some(parent) = std::path::Path::new(bin).parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return fail(format!("cannot create {}: {e}", parent.display()));
+        }
+    }
     if let Err(e) = std::fs::copy(&exe, bin) {
-        return fail(format!("could not copy the binary to {bin}: {e}"));
+        return fail(format!("copying {} to {bin} failed: {e}", exe.display()));
     }
 
     #[cfg(target_os = "macos")]
@@ -258,14 +282,7 @@ fn install() -> ExitCode {
     }
     #[cfg(target_os = "windows")]
     {
-        // the state dir is also the binary's home; schtasks starts it at
-        // boot as SYSTEM
-        if let Some(parent) = std::path::Path::new(homebeat_core::service::BIN).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Err(e) = std::fs::copy(&exe, homebeat_core::service::BIN) {
-            return fail(format!("could not copy the binary: {e}"));
-        }
+        // schtasks starts the staged binary at boot as SYSTEM
         let quoted = format!("\"{}\" daemon", homebeat_core::service::BIN);
         let out = std::process::Command::new("schtasks").args([
             "/Create", "/F", "/TN", homebeat_core::service::TASK_NAME,
@@ -283,9 +300,24 @@ fn install() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// stop the service and remove it. identity and collected history stay in
-/// the state dir; removing those is a person's choice, not a command's.
+/// stop the service and remove it - but only if it was ever here. identity
+/// and collected history stay in the state dir; removing those is a
+/// person's choice, not a command's.
 fn uninstall() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    let installed = std::path::Path::new(homebeat_core::service::PLIST_PATH).exists();
+    #[cfg(target_os = "linux")]
+    let installed = std::path::Path::new(homebeat_core::service::UNIT_PATH).exists();
+    #[cfg(target_os = "windows")]
+    let installed = std::process::Command::new("schtasks")
+        .args(["/Query", "/TN", homebeat_core::service::TASK_NAME]).output()
+        .map(|o| o.status.success()).unwrap_or(false);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let installed = false;
+    if !installed {
+        println!("nothing installed here");
+        return ExitCode::SUCCESS;
+    }
     if !homebeat_core::service::is_root() {
         #[cfg(windows)]
         return fail("uninstall needs an elevated shell. right-click your terminal, run as administrator".into());
