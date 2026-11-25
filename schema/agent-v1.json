@@ -1,0 +1,347 @@
+{
+ "$comment": "agent checkin v1. the homebeat agent posts this on its check-in interval. same description discipline as v1.json: top-level descriptions are family-facing copy (lowercase, plain, no dashes), x-internal fields stay off the privacy page. the shape is deliberately a slice of v1.json so the flag logic and the privacy page can share it.",
+ "type": "object",
+ "additionalProperties": false,
+ "required": [
+  "schema",
+  "collected_at",
+  "agent_version",
+  "os"
+ ],
+ "properties": {
+  "schema": {
+   "type": "integer",
+   "enum": [
+    1
+   ],
+   "x-internal": true
+  },
+  "collected_at": {
+   "type": "string",
+   "maxLength": 40,
+   "description": "when this check-in ran."
+  },
+  "agent_version": {
+   "type": "string",
+   "maxLength": 20,
+   "x-internal": true,
+   "description": "the version of the check-in program that sent this."
+  },
+  "hostname": {
+   "type": [
+    "string",
+    "null"
+   ],
+   "maxLength": 120,
+   "description": "the computer's own name, the one it shows on your home network."
+  },
+  "account": {
+   "description": "the account name you're logged in with (it's also the name of your home folder) and whether that account is an admin.",
+   "type": [
+    "object",
+    "null"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "username": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 120
+    },
+    "is_admin": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    }
+   }
+  },
+  "uptime_seconds": {
+   "type": [
+    "integer",
+    "null"
+   ],
+   "minimum": 0,
+   "maximum": 315360000,
+   "description": "how long since the computer last started."
+  },
+  "os": {
+   "description": "which system it is, which version, and when the computer last restarted.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "platform"
+   ],
+   "properties": {
+    "platform": {
+     "type": "string",
+     "enum": [
+      "windows",
+      "mac",
+      "linux"
+     ]
+    },
+    "name": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 120
+    },
+    "version": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 60
+    },
+    "build": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 60
+    },
+    "arch": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 30
+    },
+    "last_boot": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 40
+    }
+   }
+  },
+  "disks": {
+   "description": "each drive's size, how much space is free and whether the drive reports any health problems.",
+   "type": [
+    "array",
+    "null"
+   ],
+   "maxItems": 32,
+   "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 120
+     },
+     "kind": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 40
+     },
+     "size_gb": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": 0,
+      "maximum": 10000000
+     },
+     "free_gb": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": 0,
+      "maximum": 10000000
+     },
+     "health": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 60
+     }
+    }
+   }
+  },
+  "battery": {
+   "description": "on laptops, how healthy the battery is and how many times it's been charged.",
+   "type": [
+    "object",
+    "null"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "present": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "health_pct": {
+     "type": [
+      "number",
+      "null"
+     ],
+     "minimum": 0,
+     "maximum": 200
+    },
+    "cycle_count": {
+     "type": [
+      "integer",
+      "null"
+     ],
+     "minimum": 0,
+     "maximum": 100000
+    },
+    "condition": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 60
+    }
+   }
+  },
+  "security": {
+   "description": "whether antivirus, the firewall and disk encryption are turned on, plus a few built in safety settings.",
+   "type": [
+    "object",
+    "null"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "av_name": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 300
+    },
+    "av_enabled": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "av_uptodate": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "firewall_on": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "disk_encryption": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 40
+    },
+    "gatekeeper": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "sip": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "xprotect_version": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 60
+    },
+    "tpm_version": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 40
+    },
+    "secure_boot": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    }
+   }
+  },
+  "updates": {
+   "description": "which system updates are waiting and when the last one was installed.",
+   "type": [
+    "object",
+    "null"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "pending": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "maxItems": 200,
+     "items": {
+      "type": "string",
+      "maxLength": 300
+     }
+    },
+    "last_installed": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 40
+    }
+   }
+  },
+  "backup": {
+   "description": "whether backups are set up (time machine, onedrive or file history) and when the last one ran.",
+   "type": [
+    "object",
+    "null"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "enum": [
+      "time machine",
+      "onedrive",
+      "file history",
+      "none",
+      "unknown",
+      null
+     ]
+    },
+    "last": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 40
+    }
+   }
+  }
+ }
+}
