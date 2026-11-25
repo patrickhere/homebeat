@@ -1,0 +1,250 @@
+use serde_json::{json, Value};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// the first collectors: what every platform can answer with plain posix
+/// tools. the one-shot checkup scripts already prove these commands out.
+/// the rest of the schema (battery, security, updates, backup, account)
+/// stays null until each collector lands with fixtures.
+pub fn checkin_body() -> Value {
+    json!({
+        "schema": 1,
+        "collected_at": iso_now(),
+        "agent_version": crate::VERSION,
+        "hostname": hostname(),
+        "account": null,
+        "uptime_seconds": uptime(),
+        "os": os(),
+        "disks": disks(),
+        "battery": null,
+        "security": null,
+        "updates": null,
+        "backup": null,
+    })
+}
+
+/// what enroll says about the machine before it has an id.
+pub fn enroll_body() -> Value {
+    let os = os();
+    json!({
+        "hostname": hostname(),
+        "platform": os.get("platform").cloned().unwrap_or(Value::Null),
+        "os": os_name(&os),
+        "agent_version": crate::VERSION,
+    })
+}
+
+fn run(cmd: &str) -> Option<String> {
+    Command::new(cmd).output().ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn hostname() -> Value {
+    run("hostname").map(Value::String).unwrap_or(Value::Null)
+}
+
+#[cfg(target_os = "macos")]
+fn os() -> Value {
+    let sw = Command::new("sw_vers").output();
+    let (mut name, mut version) = (None, None);
+    if let Ok(out) = sw {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                match k.trim() {
+                    "ProductName" => name = Some(v.trim().to_string()),
+                    "Version" => version = Some(v.trim().to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let build = run("uname").filter(|u| !u.contains('-'));
+    json!({
+        "platform": "mac",
+        "name": name.unwrap_or_else(|| "macOS".into()),
+        "version": version,
+        "build": build,
+        "arch": std::env::consts::ARCH,
+        "last_boot": last_boot(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn os() -> Value {
+    // /etc/os-release: NAME= and VERSION_ID=, the two fields every distro ships
+    let mut name = None;
+    let mut version = None;
+    if let Ok(raw) = std::fs::read_to_string("/etc/os-release") {
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let v = v.trim_matches('"');
+                match k {
+                    "NAME" => name = Some(v.to_string()),
+                    "VERSION_ID" => version = Some(v.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let build = Command::new("uname").arg("-r").output().ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    json!({
+        "platform": "linux",
+        "name": name,
+        "version": version,
+        "build": build,
+        "arch": std::env::consts::ARCH,
+        "last_boot": last_boot(),
+    })
+}
+
+fn os_name(os: &Value) -> Value {
+    let joined = [os.get("name"), os.get("version")]
+        .into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    if joined.is_empty() { Value::Null } else { Value::String(joined) }
+}
+
+fn uptime() -> Value {
+    uptime_seconds().map(Value::from).unwrap_or(Value::Null)
+}
+
+#[cfg(target_os = "macos")]
+fn uptime_seconds() -> Option<u64> {
+    // kern.boottime: { sec = 1737000000, usec = 0 } ...
+    let sysctl = Command::new("sysctl").args(["-n", "kern.boottime"]).output().ok()?;
+    let text = String::from_utf8_lossy(&sysctl.stdout);
+    let sec = text.split("sec = ").nth(1)?.split(',').next()?.trim().to_string();
+    let boot = sec.parse::<u64>().ok()?;
+    Some(now_epoch().saturating_sub(boot))
+}
+
+#[cfg(target_os = "linux")]
+fn uptime_seconds() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/uptime").ok()?;
+    raw.split_whitespace().next()?.split('.').next()?.parse().ok()
+}
+
+fn last_boot() -> Value {
+    uptime_seconds()
+        .map(|u| iso_from_epoch(now_epoch().saturating_sub(u)))
+        .map(Value::String)
+        .unwrap_or(Value::Null)
+}
+
+/// real mounts only, in gb. the checkup script proved both sources out:
+/// system_profiler on mac (physical volumes + smart, no df noise),
+/// df -k -P on linux with a 1gb floor that drops tmpfs and friends.
+#[cfg(target_os = "macos")]
+fn disks() -> Value {
+    let out = match Command::new("system_profiler").args(["SPStorageDataType", "-json"]).output() {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => return Value::Null,
+    };
+    let data: Value = match serde_json::from_slice(&out) {
+        Ok(v) => v,
+        Err(_) => return Value::Null,
+    };
+    let mut rows = Vec::new();
+    for s in data["SPStorageDataType"].as_array().into_iter().flatten() {
+        // internal disks only: mounted installer images and simulator runtimes
+        // show up here too and are noise, not "the computer's disk". external
+        // drives get their own look when their collector lands.
+        if s["physical_drive"]["is_internal_disk"].as_str() != Some("yes") {
+            continue;
+        }
+        let pd = &s["physical_drive"];
+        rows.push(json!({
+            "name": s["_name"].as_str().or(s["mount_point"].as_str()),
+            "kind": pd["medium_type"].as_str(),
+            "size_gb": s["size_in_bytes"].as_f64().map(|b| b / 1_073_741_824.0),
+            "free_gb": s["free_space_in_bytes"].as_f64().map(|b| b / 1_073_741_824.0),
+            "health": pd["smart_status"].as_str(),
+        }));
+    }
+    if rows.is_empty() { Value::Null } else { Value::Array(rows) }
+}
+
+#[cfg(target_os = "linux")]
+fn disks() -> Value {
+    let out = match Command::new("df").args(["-k", "-P"]).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        _ => return Value::Null,
+    };
+    let mut rows = Vec::new();
+    for line in out.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 || !cols[5].starts_with('/') {
+            continue;
+        }
+        let (size, free) = (cols[1].parse::<f64>().ok(), cols[3].parse::<f64>().ok());
+        if let (Some(size), Some(free)) = (size, free) {
+            // pseudo filesystems (tmpfs, devfs, efi partitions) are tiny: skip them
+            if size < 1_048_576.0 {
+                continue;
+            }
+            rows.push(json!({
+                "name": cols[5],
+                "kind": null,
+                "size_gb": size / 1_048_576.0,
+                "free_gb": free / 1_048_576.0,
+                "health": null,
+            }));
+        }
+    }
+    if rows.is_empty() { Value::Null } else { Value::Array(rows) }
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// utc iso 8601 without a date crate: civil-from-days, howard hinnant's algorithm.
+fn iso_from_epoch(epoch: u64) -> String {
+    let days = (epoch / 86400) as i64;
+    let secs = epoch % 86400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+fn iso_now() -> String {
+    iso_from_epoch(now_epoch())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_dates_are_real_dates() {
+        assert_eq!(iso_from_epoch(0), "1970-01-01T00:00:00Z");
+        // 2026-11-25 04:05:06 utc
+        assert_eq!(iso_from_epoch(1_795_579_506), "2026-11-25T04:05:06Z");
+        // a leap day: 2024-02-29
+        assert_eq!(iso_from_epoch(1_709_164_800), "2024-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn checkin_body_is_schema_shaped() {
+        let body = checkin_body();
+        assert_eq!(body["schema"], 1);
+        assert_eq!(body["os"]["platform"], if cfg!(target_os = "macos") { "mac" } else { "linux" });
+        // collected_at parses back as a date-looking string
+        assert!(body["collected_at"].as_str().unwrap().ends_with('Z'));
+        // the not-yet-collected fields are explicit nulls, never missing
+        for key in ["battery", "security", "updates", "backup", "account"] {
+            assert!(body[key].is_null(), "{key}");
+        }
+    }
+}

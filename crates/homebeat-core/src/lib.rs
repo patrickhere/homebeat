@@ -3,6 +3,7 @@
 //! server client land here as the build proceeds.
 
 pub mod client;
+pub mod collect;
 pub mod identity;
 
 use std::ffi::OsString;
