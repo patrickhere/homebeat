@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS enroll_tokens (
   hash TEXT PRIMARY KEY,
   created REAL NOT NULL,
   revoked INTEGER NOT NULL DEFAULT 0,
-  note TEXT NOT NULL DEFAULT ''
+  note TEXT NOT NULL DEFAULT '',
+  used_at REAL
 );
 CREATE TABLE IF NOT EXISTS checkin_daily (
   device_id TEXT NOT NULL,
@@ -85,8 +86,11 @@ impl Store {
     pub fn open(path: &str) -> Result<Self, String> {
         let db = Connection::open(path).map_err(|e| e.to_string())?;
         db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-        // a db from before groups: add the column, ignore "already there"
+        // a db from before groups and one-time tokens: add the columns,
+        // ignore "already there". separate calls so one failure never
+        // blocks the other
         let _ = db.execute("ALTER TABLE devices ADD COLUMN group_name TEXT NOT NULL DEFAULT ''", []);
+        let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN used_at REAL", []);
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
             .map_err(|e| e.to_string())?;
         Ok(Store { db: Mutex::new(db) })
@@ -108,12 +112,16 @@ impl Store {
             return false;
         }
         let db = self.db.lock().unwrap();
-        let Ok(mut rows) = db.prepare("SELECT hash, revoked FROM enroll_tokens") else { return false };
-        let Ok(iter) = rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) else { return false };
+        let Ok(mut rows) = db.prepare("SELECT hash, revoked, used_at FROM enroll_tokens") else { return false };
+        let Ok(iter) = rows.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<f64>>(2)?))
+        }) else { return false };
         let given = hash(token);
         for row in iter.flatten() {
-            let (h, revoked) = row;
-            if revoked == 0 && ct_eq(h.as_bytes(), given.as_bytes()) {
+            let (h, revoked, used_at) = row;
+            // one-time: a token that has already enrolled its machine is as
+            // dead as a revoked one, whatever the agent docs say
+            if revoked == 0 && used_at.is_none() && ct_eq(h.as_bytes(), given.as_bytes()) {
                 return true;
             }
         }
@@ -130,17 +138,26 @@ impl Store {
         token
     }
 
+    /// a token is one-time: mark it spent once its machine is enrolled.
+    /// a refused enroll (bad fields, daily cap) never spends it
+    pub fn use_enroll_token(&self, token: &str, now: f64) {
+        let db = self.db.lock().unwrap();
+        let _ = db.execute("UPDATE enroll_tokens SET used_at = ?1 WHERE hash = ?2",
+                           rusqlite::params![now, hash(token)]);
+    }
+
     pub fn revoke_enroll_token(&self, token_hash: &str) -> bool {
         let db = self.db.lock().unwrap();
         db.execute("UPDATE enroll_tokens SET revoked = 1 WHERE hash = ?1", [token_hash])
             .map(|n| n > 0).unwrap_or(false)
     }
 
-    pub fn list_enroll_tokens(&self) -> Vec<(String, f64, bool, String)> {
+    pub fn list_enroll_tokens(&self) -> Vec<(String, f64, bool, String, Option<f64>)> {
         let db = self.db.lock().unwrap();
-        let Ok(mut rows) = db.prepare("SELECT hash, created, revoked, note FROM enroll_tokens ORDER BY created DESC") else { return vec![] };
+        let Ok(mut rows) = db.prepare("SELECT hash, created, revoked, note, used_at FROM enroll_tokens ORDER BY created DESC") else { return vec![] };
         let Ok(iter) = rows.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)? != 0, r.get::<_, String>(3)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)? != 0,
+                r.get::<_, String>(3)?, r.get::<_, Option<f64>>(4)?))
         }) else { return vec![] };
         iter.flatten().collect()
     }
@@ -304,6 +321,25 @@ mod tests {
         let hash_of = hash(&raw);
         assert!(s.revoke_enroll_token(&hash_of));
         assert!(!s.enroll_token_ok(&raw));
+    }
+
+    #[test]
+    fn an_enroll_token_works_once() {
+        let s = store();
+        let raw = s.mint_enroll_token(100.0, "for mom's laptop");
+        assert!(s.enroll_token_ok(&raw));
+        // a successful enroll spends it
+        s.use_enroll_token(&raw, 101.0);
+        assert!(!s.enroll_token_ok(&raw));
+        // and the tokens page says so
+        let tokens = s.list_enroll_tokens();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].3, "for mom's laptop");
+        assert_eq!(tokens[0].4, Some(101.0));
+        // a refused enroll never spends a fresh one
+        let fresh = s.mint_enroll_token(200.0, "");
+        assert!(!s.enroll_token_ok("wrong"));
+        assert!(s.enroll_token_ok(&fresh));
     }
 
     #[test]

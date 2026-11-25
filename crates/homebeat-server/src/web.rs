@@ -146,8 +146,10 @@ fn tokens_page(app: &App, fresh: Option<&str>, _error: &str) -> Response {
         r#"<p class="fresh">new token (shown once, copy it now):<br><code>{}</code></p>"#, esc(t)))
         .unwrap_or_default();
     let mut rows = String::new();
-    for (hash, created, revoked, note) in app.store.list_enroll_tokens() {
-        let status = if revoked { "revoked" } else { "active" };
+    for (hash, created, revoked, note, used_at) in app.store.list_enroll_tokens() {
+        let status = if revoked { "revoked" }
+            else if used_at.is_some() { "used" }
+            else { "active" };
         let revoke = if revoked { String::new() } else { format!(
             r#"<form method="post" action="/tokens/{}/revoke"><button>revoke</button></form>"#, esc(&hash)) };
         rows.push_str(&format!(
