@@ -25,6 +25,10 @@ pub struct Oidc {
     pub client_secret: String,
     /// where the issuer sends the browser back: {base}/callback
     pub redirect_url: String,
+    /// who may log in (emails or usernames, from HOMEBEAT_OIDC_ALLOWED).
+    /// empty means the provider's own restriction is the only gate - fine
+    /// behind a pocket id group rule, not fine at a public flip
+    pub allowed: Vec<String>,
 }
 
 const SESSION_DAYS: f64 = 7.0;
@@ -105,10 +109,22 @@ impl Auth {
         ];
         // ureq wants borrowed pairs; the strings above live long enough
         let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        agent.post(&end.token).send_form(form)
+        let resp: serde_json::Value = agent.post(&end.token).send_form(form)
             .map_err(|e| format!("the login provider said no: {e}"))?
             .body_mut().read_json::<serde_json::Value>()
             .map_err(|e| format!("the login provider's answer was not json: {e}"))?;
+        // the allow-list is the server's own gate: fail closed, so an
+        // issuer that authenticates the whole world (google) cannot make
+        // every account an admin. the claims are decoded, not
+        // signature-verified - see the module note
+        if !oidc.allowed.is_empty() {
+            let claims = resp.get("id_token").and_then(|t| t.as_str())
+                .and_then(id_token_claims)
+                .unwrap_or(serde_json::Value::Null);
+            if !allowed_by(&oidc.allowed, &claims) {
+                return Err("this account is not on homebeat's admin list".into());
+            }
+        }
         let session = random_hex(32);
         self.sessions.lock().unwrap()
             .insert(session.clone(), now_epoch() + SESSION_DAYS * 86400.0);
@@ -169,6 +185,24 @@ fn code_challenge(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(d)
 }
 
+/// the id_token's payload claims, decoded but NOT signature-verified -
+/// see the module note
+fn id_token_claims(token: &str) -> Option<serde_json::Value> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('=')).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// does one of the admin's names match the claims? sub, username or
+/// email all count, so the list can hold whichever the admin knows
+fn allowed_by(allowed: &[String], claims: &serde_json::Value) -> bool {
+    ["sub", "preferred_username", "email"].iter().any(|key| {
+        claims.get(key).and_then(|x| x.as_str())
+            .is_some_and(|v| allowed.iter().any(|a| a.eq_ignore_ascii_case(v)))
+    })
+}
+
 /// the one escape both flow urls need: client id and redirect url can
 /// contain reserved characters and must not break the query string
 fn urlencode(s: &str) -> String {
@@ -216,5 +250,32 @@ mod tests {
         assert_eq!(urlencode("a b&c=d"), "a%20b%26c%3Dd");
         assert_eq!(urlencode("https://beat.hartforge.dev/callback"),
                    "https://beat.hartforge.dev/callback");
+    }
+
+    #[test]
+    fn the_allow_list_matches_email_username_or_sub() {
+        let claims: serde_json::Value = serde_json::json!({
+            "sub": "8b27", "preferred_username": "patrick", "email": "p@hartforge.dev"
+        });
+        let list = vec!["p@hartforge.dev".to_string()];
+        assert!(allowed_by(&list, &claims));
+        let list = vec!["Patrick".to_string()];
+        assert!(allowed_by(&list, &claims), "username match should be case-insensitive");
+        let list = vec!["8b27".to_string()];
+        assert!(allowed_by(&list, &claims));
+        let list = vec!["someone-else".to_string()];
+        assert!(!allowed_by(&list, &claims));
+        // no claims at all: nobody is on the list
+        assert!(!allowed_by(&list, &serde_json::Value::Null));
+    }
+
+    #[test]
+    fn the_claims_come_off_the_id_token_payload() {
+        // {"sub":"8b27","email":"p@hartforge.dev"}, jwt-shaped
+        let t = format!("e30.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"sub":"8b27","email":"p@hartforge.dev"}"#));
+        let claims = id_token_claims(&t).unwrap();
+        assert_eq!(claims["email"], "p@hartforge.dev");
+        assert!(id_token_claims("garbage").is_none());
     }
 }

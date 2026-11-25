@@ -65,12 +65,18 @@ fn main() {
         std::env::var("HOMEBEAT_OIDC_CLIENT_SECRET").ok().filter(|s| !s.is_empty()),
         std::env::var("HOMEBEAT_BASE_URL").ok().filter(|s| !s.is_empty()),
     );
+    // who may log in through the provider: emails or usernames, comma
+    // separated. empty leans on the provider's own restriction instead
+    let allowed = std::env::var("HOMEBEAT_OIDC_ALLOWED").unwrap_or_default()
+        .split(',').map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()).collect::<Vec<_>>();
     let oidc = match oidc_env {
         (Some(issuer), Some(client_id), Some(client_secret), Some(base)) => Some(auth::Oidc {
             issuer,
             client_id,
             client_secret,
             redirect_url: format!("{}/callback", base.trim_end_matches('/')),
+            allowed,
         }),
         (None, None, None, None) => None,
         _ => {

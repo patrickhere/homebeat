@@ -274,14 +274,24 @@ pub async fn callback(State(app): State<App>, uri: axum::http::Uri) -> Response 
         .unwrap_or_else(|_| Err("the login died mid-flight, start again".into()));
     match finished {
         Ok(session) => {
+            // Secure rides along whenever the panel is reached over
+            // https, which the declared base url decides
+            let secure = app.auth.oidc.as_ref()
+                .is_some_and(|o| o.redirect_url.starts_with("https"));
             let mut r = Redirect::to("/").into_response();
             r.headers_mut().insert(header::SET_COOKIE,
-                format!("hb_session={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-                        7 * 24 * 3600).parse().unwrap());
+                session_cookie_header(&session, secure).parse().unwrap());
             r
         }
         Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
     }
+}
+
+/// the admin session cookie, built. Lax is the csrf guard for the form
+/// posts this session will be allowed to make
+fn session_cookie_header(session: &str, secure: bool) -> String {
+    format!("hb_session={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
+            7 * 24 * 3600, if secure { "; Secure" } else { "" })
 }
 
 /// GET /logout - drop the session, back to the door
@@ -551,6 +561,13 @@ mod tests {
         (store, auth, router)
     }
 
+    #[test]
+    fn the_session_cookie_is_secure_only_over_https() {
+        assert!(session_cookie_header("abc", true).contains("; Secure"));
+        assert!(!session_cookie_header("abc", false).contains("Secure"));
+        assert!(session_cookie_header("abc", false).contains("HttpOnly"));
+    }
+
     fn bare(method: &str, uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
         let mut r = Request::builder().method(method).uri(uri);
         for (k, v) in headers {
@@ -577,6 +594,7 @@ mod tests {
             client_id: "homebeat".into(),
             client_secret: "s".into(),
             redirect_url: "https://beat.example/callback".into(),
+            allowed: vec![],
         }));
         let r = router.clone().oneshot(bare("GET", "/", &[])).await.unwrap();
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
@@ -612,6 +630,7 @@ mod tests {
             client_id: "homebeat".into(),
             client_secret: "s".into(),
             redirect_url: "https://beat.example/callback".into(),
+            allowed: vec![],
         }));
         let r = router.clone().oneshot(bare("GET", "/callback?code=x&state=never-started", &[])).await.unwrap();
         assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
