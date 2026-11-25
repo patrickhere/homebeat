@@ -2,6 +2,8 @@
 //! version + state dir for now; collectors, the sqlite store and the
 //! server client land here as the build proceeds.
 
+pub mod identity;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 
