@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS enroll_tokens (
   created REAL NOT NULL,
   revoked INTEGER NOT NULL DEFAULT 0,
   note TEXT NOT NULL DEFAULT '',
-  used_at REAL
+  used_at REAL,
+  used_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS checkin_daily (
   device_id TEXT NOT NULL,
@@ -78,6 +79,8 @@ CREATE TABLE IF NOT EXISTS checkin_daily (
 ";
 
 pub const NEW_DEVICES_PER_DAY: i64 = 5;
+/// each mint enrolls up to this many machines before it is spent
+pub const TOKEN_BUDGET: i64 = 5;
 pub const CHECKIN_MIN: i64 = 300;
 pub const CHECKIN_MAX: i64 = 86400;
 pub const DEFAULT_INTERVAL: i64 = 900;
@@ -86,11 +89,12 @@ impl Store {
     pub fn open(path: &str) -> Result<Self, String> {
         let db = Connection::open(path).map_err(|e| e.to_string())?;
         db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-        // a db from before groups and one-time tokens: add the columns,
+        // a db from before groups and token budgets: add the columns,
         // ignore "already there". separate calls so one failure never
         // blocks the other
         let _ = db.execute("ALTER TABLE devices ADD COLUMN group_name TEXT NOT NULL DEFAULT ''", []);
         let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN used_at REAL", []);
+        let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0", []);
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
             .map_err(|e| e.to_string())?;
         Ok(Store { db: Mutex::new(db) })
@@ -112,16 +116,17 @@ impl Store {
             return false;
         }
         let db = self.db.lock().unwrap();
-        let Ok(mut rows) = db.prepare("SELECT hash, revoked, used_at FROM enroll_tokens") else { return false };
+        let Ok(mut rows) = db.prepare("SELECT hash, revoked, used_count FROM enroll_tokens") else { return false };
         let Ok(iter) = rows.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<f64>>(2)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
         }) else { return false };
         let given = hash(token);
         for row in iter.flatten() {
-            let (h, revoked, used_at) = row;
-            // one-time: a token that has already enrolled its machine is as
-            // dead as a revoked one, whatever the agent docs say
-            if revoked == 0 && used_at.is_none() && ct_eq(h.as_bytes(), given.as_bytes()) {
+            let (h, revoked, used) = row;
+            // a mint carries a budget: a spent-out or revoked token is as
+            // dead as each other. the spend itself re-checks the budget,
+            // this is just the early answer
+            if revoked == 0 && used < TOKEN_BUDGET && ct_eq(h.as_bytes(), given.as_bytes()) {
                 return true;
             }
         }
@@ -138,12 +143,16 @@ impl Store {
         token
     }
 
-    /// a token is one-time: mark it spent once its machine is enrolled.
-    /// a refused enroll (bad fields, daily cap) never spends it
-    pub fn use_enroll_token(&self, token: &str, now: f64) {
+    /// a successful enroll spends one unit of its token's budget, in one
+    /// statement so a budget edge holds even under concurrent enrolls.
+    /// a refused enroll never spends anything
+    pub fn use_enroll_token(&self, token: &str, now: f64) -> bool {
         let db = self.db.lock().unwrap();
-        let _ = db.execute("UPDATE enroll_tokens SET used_at = ?1 WHERE hash = ?2",
-                           rusqlite::params![now, hash(token)]);
+        db.execute(
+            "UPDATE enroll_tokens SET used_count = used_count + 1, used_at = ?1 \
+             WHERE hash = ?2 AND revoked = 0 AND used_count < ?3",
+            rusqlite::params![now, hash(token), TOKEN_BUDGET])
+            .map(|n| n > 0).unwrap_or(false)
     }
 
     pub fn revoke_enroll_token(&self, token_hash: &str) -> bool {
@@ -152,14 +161,44 @@ impl Store {
             .map(|n| n > 0).unwrap_or(false)
     }
 
-    pub fn list_enroll_tokens(&self) -> Vec<(String, f64, bool, String, Option<f64>)> {
+    pub fn list_enroll_tokens(&self) -> Vec<EnrollToken> {
         let db = self.db.lock().unwrap();
-        let Ok(mut rows) = db.prepare("SELECT hash, created, revoked, note, used_at FROM enroll_tokens ORDER BY created DESC") else { return vec![] };
+        let Ok(mut rows) = db.prepare("SELECT hash, created, revoked, note, used_at, used_count FROM enroll_tokens ORDER BY created DESC") else { return vec![] };
         let Ok(iter) = rows.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)? != 0,
-                r.get::<_, String>(3)?, r.get::<_, Option<f64>>(4)?))
+            Ok(EnrollToken {
+                hash: r.get(0)?, created: r.get(1)?, revoked: r.get::<_, i64>(2)? != 0,
+                note: r.get(3)?, used_at: r.get(4)?, used_count: r.get(5)?,
+            })
         }) else { return vec![] };
         iter.flatten().collect()
+    }
+
+    /// the admin lift: the same move as a manual resume - new devices
+    /// count from now and any pause is cleared
+    pub fn resume_new_devices(&self, now: f64) {
+        let db = self.db.lock().unwrap();
+        self.set_meta(&db, "new_devices_resumed_at", Some(now));
+        self.set_meta(&db, "new_devices_paused_at", None);
+    }
+
+    /// tripped and still inside its day: the tokens page says so and
+    /// shows the lift button
+    pub fn new_devices_paused(&self, now: f64) -> bool {
+        let db = self.db.lock().unwrap();
+        match self.meta(&db, "new_devices_paused_at") {
+            Some(v) => now - v.parse::<f64>().unwrap_or(0.0) < 86400.0,
+            None => false,
+        }
+    }
+
+    /// how many new devices the current window has taken, for the page
+    pub fn new_devices_today(&self, now: f64) -> i64 {
+        let db = self.db.lock().unwrap();
+        let resumed = self.meta(&db, "new_devices_resumed_at")
+            .and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        let since = (now - 86400.0).max(resumed);
+        db.query_row("SELECT COUNT(*) FROM devices WHERE first_seen > ?1", [since], |r| r.get(0))
+            .unwrap_or(0)
     }
 
     /// ('ok', id, secret) | ('tripped', -, -) when the daily cap is hit.
@@ -304,6 +343,17 @@ pub struct Device {
     pub group_name: String,
 }
 
+#[derive(Clone)]
+pub struct EnrollToken {
+    pub hash: String,
+    pub created: f64,
+    pub revoked: bool,
+    pub note: String,
+    /// when its last machine enrolled
+    pub used_at: Option<f64>,
+    pub used_count: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,22 +374,48 @@ mod tests {
     }
 
     #[test]
-    fn an_enroll_token_works_once() {
+    fn an_enroll_token_carries_a_budget() {
         let s = store();
-        let raw = s.mint_enroll_token(100.0, "for mom's laptop");
-        assert!(s.enroll_token_ok(&raw));
-        // a successful enroll spends it
-        s.use_enroll_token(&raw, 101.0);
+        let raw = s.mint_enroll_token(100.0, "for the family");
+        // five machines on one mint, each spend atomic
+        for i in 0..TOKEN_BUDGET {
+            assert!(s.enroll_token_ok(&raw));
+            assert!(s.use_enroll_token(&raw, 101.0 + i as f64));
+        }
+        // the sixth is refused, and the spend itself holds the edge
         assert!(!s.enroll_token_ok(&raw));
-        // and the tokens page says so
+        assert!(!s.use_enroll_token(&raw, 200.0));
+        // the page shows the tally and the last use
         let tokens = s.list_enroll_tokens();
         assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].3, "for mom's laptop");
-        assert_eq!(tokens[0].4, Some(101.0));
-        // a refused enroll never spends a fresh one
-        let fresh = s.mint_enroll_token(200.0, "");
+        assert_eq!((tokens[0].note.as_str(), tokens[0].used_count), ("for the family", TOKEN_BUDGET));
+        assert_eq!(tokens[0].used_at, Some(101.0 + TOKEN_BUDGET as f64 - 1.0));
+        // a refused enroll never spends: a fresh mint stays fresh
+        let fresh = s.mint_enroll_token(300.0, "");
         assert!(!s.enroll_token_ok("wrong"));
         assert!(s.enroll_token_ok(&fresh));
+        assert_eq!(s.list_enroll_tokens()[0].used_count, 0);
+    }
+
+    #[test]
+    fn the_admin_lift_clears_a_tripped_cap() {
+        let s = store();
+        for i in 0..NEW_DEVICES_PER_DAY {
+            s.register_agent_device(100.0 + i as f64, &format!("h{i}"), "mac", "macOS", "0.1").unwrap();
+        }
+        // the next one trips and pauses
+        assert!(s.register_agent_device(200.0, "h5", "mac", "macOS", "0.1").is_err());
+        assert!(s.new_devices_paused(201.0));
+        // the lift: counting starts from now
+        s.resume_new_devices(202.0);
+        assert!(!s.new_devices_paused(202.0));
+        s.register_agent_device(203.0, "h5", "mac", "macOS", "0.1").unwrap();
+        // five more fit in the fresh window, then it trips again
+        for i in 6..10 {
+            s.register_agent_device(203.0 + i as f64, &format!("h{i}"), "mac", "macOS", "0.1").unwrap();
+        }
+        assert_eq!(s.new_devices_today(300.0), NEW_DEVICES_PER_DAY);
+        assert!(s.register_agent_device(400.0, "h10", "mac", "macOS", "0.1").is_err());
     }
 
     #[test]

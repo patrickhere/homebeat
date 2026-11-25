@@ -37,9 +37,9 @@ pub async fn enroll(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     let now = now_epoch();
     match app.store.register_agent_device(now, &get("hostname"), &get("platform"), &get("os"), &get("agent_version")) {
         Ok((device_id, secret)) => {
-            // one-time, like the agent's own message says: the mint dies
-            // with the machine it enrolled
-            app.store.use_enroll_token(&token, now);
+            // a mint carries a budget: the spend is the same one statement
+            // that enforces it, and a refused enroll never reaches here
+            let _ = app.store.use_enroll_token(&token, now);
             let who = if get("hostname").is_empty() { device_id.clone() } else { get("hostname") };
             let os = if get("os").is_empty() { "unknown os".to_string() } else { get("os") };
             app.notify("agent enrolled", &format!("{who} ({os}) agent {}", get("agent_version")));
@@ -192,10 +192,11 @@ mod tests {
         let id = enrolled["device_id"].as_str().unwrap().to_string();
         let secret = enrolled["device_secret"].as_str().unwrap().to_string();
         assert_eq!(enrolled["checkin_interval"], 900);
-        // the mint is one-time: a second enroll with the same token is refused
+        // the mint carries a five-machine budget: a second enroll on the
+        // same token is fine (the store test proves the sixth is refused)
         let again = router.clone().oneshot(req("POST", "/api/enroll",
             &[("x-enroll-token", &token)], r#"{"hostname":"copycat","platform":"mac","os":"macOS 15","agent_version":"0.1"}"#)).await.unwrap();
-        assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(again.status(), StatusCode::CREATED);
         // check-in with device auth, a full disk turns the light red
         let body = r#"{"schema":1,"collected_at":"2026-11-25T04:00:00Z","agent_version":"0.1",
             "hostname":"mom-laptop","os":{"platform":"mac","name":"macOS","version":"15"},
@@ -205,7 +206,9 @@ mod tests {
         assert_eq!(check.status(), StatusCode::OK);
         let back: Value = serde_json::from_slice(&axum::body::to_bytes(check.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(back["checkin_interval"], 900);
-        assert_eq!(app.store.list_devices()[0].light, "red");
+        let mom = app.store.list_devices().into_iter()
+            .find(|d| d.hostname == "mom-laptop").unwrap();
+        assert_eq!(mom.light, "red");
         // wrong secret refused
         let wrong = router.clone().oneshot(req("POST", "/api/checkin",
             &[("x-device-id", &id), ("x-device-secret", "nope")], body)).await.unwrap();

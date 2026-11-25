@@ -58,7 +58,7 @@ fn enroll(args: &[String]) -> ExitCode {
     // dir is writable BEFORE the network call, or a non-root enroll burns
     // the token and saves nothing
     if let Err(e) = probe_writable(&dir) {
-        return fail(format!("{e}. the enroll token only works once, so nothing was \
+        return fail(format!("{e}. a refused enroll does not spend its token, so nothing was \
                              sent. run: sudo homebeat enroll {url} <token>"));
     }
     match homebeat_core::client::enroll(url, token, homebeat_core::collect::enroll_body()) {

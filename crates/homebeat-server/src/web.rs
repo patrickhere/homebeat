@@ -145,23 +145,46 @@ fn tokens_page(app: &App, fresh: Option<&str>, _error: &str) -> Response {
     let fresh_html = fresh.map(|t| format!(
         r#"<p class="fresh">new token (shown once, copy it now):<br><code>{}</code></p>"#, esc(t)))
         .unwrap_or_default();
+    let now = api::now_epoch();
+    // the daily tripwire, with its one-click lift when it has tripped
+    let cap = store::NEW_DEVICES_PER_DAY;
+    let today = app.store.new_devices_today(now);
+    let window = if app.store.new_devices_paused(now) {
+        format!(
+            r#"<p class="fresh">new computers are paused today: {today} in the last day and the cap is {cap}.
+               <form method="post" action="/devices/resume"><button>let new computers in</button></form></p>"#)
+    } else {
+        format!(r#"<p>new computers in the last day: {today} of {cap}</p>"#)
+    };
     let mut rows = String::new();
-    for (hash, created, revoked, note, used_at) in app.store.list_enroll_tokens() {
-        let status = if revoked { "revoked" }
-            else if used_at.is_some() { "used" }
-            else { "active" };
-        let revoke = if revoked { String::new() } else { format!(
-            r#"<form method="post" action="/tokens/{}/revoke"><button>revoke</button></form>"#, esc(&hash)) };
+    for t in app.store.list_enroll_tokens() {
+        let status = if t.revoked { "revoked".into() }
+            else if t.used_count >= store::TOKEN_BUDGET { "spent".into() }
+            else if t.used_count == 0 { "active".into() }
+            else { format!("active ({}/{})", t.used_count, store::TOKEN_BUDGET) };
+        let revoke = if t.revoked { String::new() } else { format!(
+            r#"<form method="post" action="/tokens/{}/revoke"><button>revoke</button></form>"#, esc(&t.hash)) };
         rows.push_str(&format!(
             r#"<tr><td><code>{}...</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
-            esc(&hash[..hash.len().min(12)]), age(api::now_epoch() - created), status, esc(&note), revoke));
+            esc(&t.hash[..t.hash.len().min(12)]), age(now - t.created), status, esc(&t.note), revoke));
     }
     page("enroll tokens", &format!(r#"
         {fresh_html}
         <form method="post" action="/tokens"><button>mint a new token</button></form>
+        {window}
         <table><thead><tr><th>token</th><th>created</th><th>status</th><th>note</th><th></th></tr></thead>
         <tbody>{rows}</tbody></table>
         <p><a href="/">back to computers</a></p>"#)).into_response()
+}
+
+/// POST /devices/resume - the admin's lift for a tripped daily cap: the
+/// same move as a manual resume, new devices count from now
+pub async fn resume_new_devices(State(app): State<App>, headers: HeaderMap) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    app.store.resume_new_devices(api::now_epoch());
+    Redirect::to("/tokens").into_response()
 }
 
 /// basic auth against the configured password; none set means admin is closed
