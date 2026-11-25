@@ -265,6 +265,16 @@ fn install() -> ExitCode {
     if let Err(e) = std::fs::copy(&exe, bin) {
         return fail(format!("copying {} to {bin} failed: {e}", exe.display()));
     }
+    // fs::copy inherits the source's mode: a download that lost its exec
+    // bit would install a binary the os then refuses to run. the
+    // installed agent is always executable, whatever it was copied from
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)) {
+            return fail(format!("could not make {bin} executable: {e}"));
+        }
+    }
 
     #[cfg(target_os = "macos")]
     {
