@@ -1,0 +1,21 @@
+# the self-host backend in one command:
+#   HOMEBEAT_ADMIN_PASSWORD=... docker compose up -d
+# the sqlite db lives in the homebeat-data volume; back that up.
+services:
+  homebeat-server:
+    build: .
+    environment:
+      - HOMEBEAT_ADMIN_PASSWORD=${HOMEBEAT_ADMIN_PASSWORD:?set this in .env or the shell}
+      - HOMEBEAT_LISTEN=0.0.0.0:8787
+      # behind a reverse proxy that sets x-forwarded-for:
+      # - HOMEBEAT_TRUST_PROXY=1
+      # optional: state-change pings to your ntfy
+      # - HOMEBEAT_NTFY=https://ntfy.example.com/family-alerts
+    ports:
+      - "8787:8787"
+    volumes:
+      - homebeat-data:/data
+    restart: unless-stopped
+
+volumes:
+  homebeat-data:

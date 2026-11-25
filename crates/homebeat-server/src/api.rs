@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 /// POST /api/enroll - the agent's way in, gated by a token minted in admin
 pub async fn enroll(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let ip = ip_of(&headers);
+    let ip = ip_of(&headers, app.trust_proxy);
     let token = headers.get("x-enroll-token").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
     if !app.store.enroll_token_ok(&token) {
         if app.rl.over(&format!("enroll-bad:{ip}"), 10) {
@@ -55,7 +55,7 @@ pub async fn enroll(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
 
 /// POST /api/checkin - the heartbeat, device auth, flags computed server-side
 pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let ip = ip_of(&headers);
+    let ip = ip_of(&headers, app.trust_proxy);
     let device_id = headers.get("x-device-id").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
     let secret = headers.get("x-device-secret").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
     let Some(interval) = app.store.auth_device(&device_id, &secret) else {
@@ -113,15 +113,21 @@ fn err(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn ip_of(headers: &HeaderMap) -> String {
-    // behind caddy or another proxy the real client ip rides x-forwarded-for
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            return first.trim().to_string();
+/// the client ip for rate limits. behind a reverse proxy, x-forwarded-for
+/// carries the real client - but a directly exposed server must not trust
+/// a header any caller can forge, so the proxy is declared, not assumed.
+fn ip_of(headers: &HeaderMap, trust_proxy: bool) -> String {
+    if trust_proxy {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').next() {
+                return first.trim().to_string();
+            }
+        }
+        if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            return real.trim().to_string();
         }
     }
-    headers.get("x-real-ip").and_then(|v| v.to_str().ok())
-        .unwrap_or("local").trim().to_string()
+    "local".to_string()
 }
 
 pub fn now_epoch() -> f64 {
@@ -145,6 +151,7 @@ mod tests {
             rl: std::sync::Arc::new(RateLimits::default()),
             admin_password: "test".into(),
             ntfy_url: None,
+            trust_proxy: false,
         };
         let router = Router::new()
             .route("/api/enroll", axum::routing::post(enroll))

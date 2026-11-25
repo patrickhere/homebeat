@@ -14,6 +14,9 @@ struct App {
     rl: Arc<ratelimit::RateLimits>,
     admin_password: String,
     ntfy_url: Option<String>,
+    /// declared, not assumed: only with this does the server trust
+    /// x-forwarded-for for rate limiting
+    trust_proxy: bool,
 }
 
 impl App {
@@ -36,6 +39,7 @@ fn main() {
     let listen = std::env::var("HOMEBEAT_LISTEN").unwrap_or_else(|_| "127.0.0.1:8787".into());
     let db_path = std::env::var("HOMEBEAT_DB").unwrap_or_else(|_| "homebeat.db".into());
     let ntfy_url = std::env::var("HOMEBEAT_NTFY").ok().filter(|s| !s.is_empty());
+    let trust_proxy = std::env::var("HOMEBEAT_TRUST_PROXY").map(|v| v == "1").unwrap_or(false);
     // no password configured: mint one at startup so self-host isn't locked out
     let admin_password = match std::env::var("HOMEBEAT_ADMIN_PASSWORD") {
         Ok(p) if !p.is_empty() => p,
@@ -51,6 +55,7 @@ fn main() {
         rl: Arc::new(ratelimit::RateLimits::default()),
         admin_password,
         ntfy_url,
+        trust_proxy,
     };
     let router = Router::new()
         .route("/", get(web::index))
