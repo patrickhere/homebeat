@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/homebeat", "crates/homebeat-core", "crates/homebeat-server"]
+members = ["crates/homebeat", "crates/homebeat-core", "crates/homebeat-release", "crates/homebeat-server"]
 
 [workspace.package]
 version = "0.1.0"

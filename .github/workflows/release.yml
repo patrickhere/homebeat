@@ -1,0 +1,66 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  # the release public key, baked into every release build so agents
+  # self-update. public by design: signatures are the gate, not secrecy.
+  HOMEBEAT_UPDATE_PUBKEY: c9df66489bd0e4f8a9483e4cb98a528cef91d6e6a2bd71f2c1bb7c80cf5650f1
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          target: ${{ matrix.target }}
+      - name: musl tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: stage the binaries
+        shell: bash
+        run: |
+          mkdir -p release
+          ext=""
+          if [[ "${{ matrix.target }}" == *windows* ]]; then ext=".exe"; fi
+          cp "target/${{ matrix.target }}/release/homebeat$ext" "release/homebeat-${{ matrix.target }}$ext"
+          cp "target/${{ matrix.target }}/release/homebeat-server$ext" "release/homebeat-server-${{ matrix.target }}$ext"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: release/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" --draft --verify-tag \
+            --title "homebeat ${{ github.ref_name }}" \
+            release/*
+      - name: remind the signer
+        run: |
+          echo "draft created with artifacts. to finish:"
+          echo "  gh release download ${{ github.ref_name }} --pattern 'homebeat-*' --dir ."
+          echo "  cargo run -p homebeat-release -- sign ${{ github.ref_name }} <dir>"
+          echo "  gh release upload ${{ github.ref_name }} <dir>/manifest.json"
+          echo "  gh release edit ${{ github.ref_name }} --draft=false"

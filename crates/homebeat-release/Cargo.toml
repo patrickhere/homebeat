@@ -1,0 +1,13 @@
+[package]
+name = "homebeat-release"
+version.workspace = true
+edition.workspace = true
+
+# a dev tool, never shipped: generates the release keypair and signs the
+# update manifest. the private key stays on the machine that signs.
+
+[dependencies]
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+getrandom = { version = "0.4", features = ["sys_rng"] }
