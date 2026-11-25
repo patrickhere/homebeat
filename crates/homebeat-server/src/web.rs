@@ -5,8 +5,13 @@ use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use base64::Engine;
 use serde_json::json;
 
-/// GET / - the one page a family admin needs: every computer and its light
-pub async fn index(State(app): State<App>) -> Response {
+/// GET / - the one page a family admin needs: every computer and its
+/// light. it names the family's machines, so it sits behind the admin
+/// password like everything else; the api stays token-gated and open.
+pub async fn index(State(app): State<App>, headers: HeaderMap) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
     let now = api::now_epoch();
     let mut rows = String::new();
     for d in app.store.list_devices() {

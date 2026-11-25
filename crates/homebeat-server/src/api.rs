@@ -58,6 +58,11 @@ pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
     let ip = ip_of(&headers, app.trust_proxy);
     let device_id = headers.get("x-device-id").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
     let secret = headers.get("x-device-secret").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
+    // no credentials at all is a lost agent, not a stolen id: its own
+    // message, so a family machine's logs say the right thing
+    if device_id.is_empty() || secret.is_empty() {
+        return err(StatusCode::UNAUTHORIZED, "no device credentials sent");
+    }
     let Some(interval) = app.store.auth_device(&device_id, &secret) else {
         if app.rl.over(&format!("checkin-bad:{ip}"), 20) {
             return err(StatusCode::TOO_MANY_REQUESTS, "too many bad check-ins, try again in an hour");
