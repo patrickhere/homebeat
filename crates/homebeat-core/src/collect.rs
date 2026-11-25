@@ -54,7 +54,7 @@ fn os() -> Value {
             if let Some((k, v)) = line.split_once(':') {
                 match k.trim() {
                     "ProductName" => name = Some(v.trim().to_string()),
-                    "Version" => version = Some(v.trim().to_string()),
+                    "ProductVersion" => version = Some(v.trim().to_string()),
                     _ => {}
                 }
             }
@@ -178,6 +178,7 @@ fn disks() -> Value {
         Err(_) => return Value::Null,
     };
     let mut rows = Vec::new();
+    let mut seen_drives: Vec<String> = Vec::new();
     for s in data["SPStorageDataType"].as_array().into_iter().flatten() {
         // internal disks only: mounted installer images and simulator runtimes
         // show up here too and are noise, not "the computer's disk". external
@@ -185,6 +186,16 @@ fn disks() -> Value {
         if s["physical_drive"]["is_internal_disk"].as_str() != Some("yes") {
             continue;
         }
+        // apfs volumes share one physical drive and one pool of space: the
+        // same drive reports once, not once per volume
+        let drive = s["physical_drive"]["device_name"].as_str()
+            .or_else(|| s["physical_drive"]["model"].as_str())
+            .or_else(|| s["mount_point"].as_str())
+            .unwrap_or("").to_string();
+        if seen_drives.contains(&drive) {
+            continue;
+        }
+        seen_drives.push(drive);
         let pd = &s["physical_drive"];
         rows.push(json!({
             "name": s["_name"].as_str().or(s["mount_point"].as_str()),
