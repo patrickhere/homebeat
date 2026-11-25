@@ -32,8 +32,8 @@ very early days. what exists today:
 - ci that builds and tests every target: musl for any-distro linux, both mac
   arches, windows
 
-planned next: windows collectors and its install (task scheduler), signed
-self-updates, the one-line installer, the server's deploy story.
+planned next: signed self-updates and the release pipeline, the one-line
+installer, the server's deploy story.
 
 ## try it
 
