@@ -18,7 +18,8 @@ pub fn collect() -> Value {
 #[cfg(target_os = "windows")]
 fn windows() -> Value {
     // the one-shot script's proven query: pending update titles plus the
-    // newest successful install, defender definitions excluded
+    // newest successful install, defender definitions excluded. the WU
+    // search can run long, so it gets the same cap as apple's.
     let script = r#"
 $out = @{ pending = @(); last_installed = $null }
 try {
@@ -37,15 +38,20 @@ try {
                     if ($null -eq $newest -or $h.Date -gt $newest) { $newest = $h.Date }
                 }
             }
-            if ($newest) { $out.last_installed = $newest.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+            if ($newest) {
+                # WU history dates arrive already in utc; ToUniversalTime()
+                # would shift them again (caught by the lab: a future date)
+                $out.last_installed = $newest.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            }
+
         }
     } catch { }
 } catch { }
 $out | ConvertTo-Json -Compress
 "#;
-    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output();
+    let out = run_capped("powershell", &["-NoProfile", "-NonInteractive", "-Command", script], 60);
     let data: Value = match out {
-        Ok(o) if o.status.success() => match serde_json::from_slice(&o.stdout) {
+        Ok(s) if !s.is_empty() => match serde_json::from_str(&s) {
             Ok(v) => v,
             Err(_) => return Value::Null,
         },
@@ -73,7 +79,7 @@ fn mac() -> Value {
 }
 
 /// run a command and kill it after `secs`: a hung collector never hangs the agent
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn run_capped(cmd: &str, args: &[&str], secs: u64) -> String {
     use std::io::Read;
     use std::time::Duration;
