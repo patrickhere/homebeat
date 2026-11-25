@@ -39,7 +39,7 @@ pub async fn index(State(app): State<App>, headers: HeaderMap) -> Response {
         body.push_str("</tbody></table>");
     }
     page("computers", &format!(
-        "{body}<p><a href=\"/tokens\">enroll tokens</a> · <a href=\"/notifications\">notifications</a></p>")).into_response()
+        "{body}<p><a href=\"/tokens\">enroll tokens</a> · <a href=\"/notifications\">notifications</a> · <a href=\"/people\">people</a></p>")).into_response()
 }
 
 const TABLE_OPEN: &str = "<table><thead><tr><th>computer</th><th>platform</th><th>os</th>\
@@ -435,10 +435,15 @@ pub async fn device(State(app): State<App>, headers: HeaderMap, Path(id): Path<S
         .and_then(|s| serde_json::from_str(s).ok());
     let startup: Option<Vec<Value>> = snapshots.get("startup")
         .and_then(|s| serde_json::from_str(s).ok());
-    let mut body = format!(
-        r#"<p><span class="dot {}"></span>{} · {} · {} · last check-in {} · <a href="/">all computers</a></p>"#,
+    let mut header = format!(
+        r#"<p><span class="dot {}"></span>{} · {} · {} · last check-in {}"#,
         esc(&d.light), esc(&if d.hostname.is_empty() { &d.id } else { &d.hostname }),
         esc(&d.platform), live, ago);
+    if let Some(person) = &d.person_name {
+        header.push_str(&format!(" · {}'s", esc(person)));
+    }
+    header.push_str(r#" · <a href="/">all computers</a></p>"#);
+    let mut body = header;
     // the incident list first: it is why the page gets opened
     let flagged = app.store.flagged_recent(&id, 12);
     if !flagged.is_empty() {
@@ -511,7 +516,32 @@ pub async fn device(State(app): State<App>, headers: HeaderMap, Path(id): Path<S
         body.push_str(&format!(
             "<h2>starts on its own ({})</h2><ul class=\"cols\">{list}</ul>", items.len()));
     }
+    body.push_str(&printers_html(report.as_ref().map(|(_, v)| v)));
+    // whose machine: a pick from the people page
+    let people = app.store.list_people();
+    if !people.is_empty() || d.person_name.is_some() {
+        let options = people.iter().map(|(_, name, _)| format!(
+            r#"<option value="{}">{}</option>"#, esc(name), esc(name))).collect::<String>();
+        let current = d.person_name.as_deref().unwrap_or("");
+        body.push_str(&format!(
+            r#"<h2>whose computer</h2><form method="post" action="/devices/{}/person">\
+               <input name="person" value="{}" list="people" placeholder="person"><datalist id="people">{options}</datalist>\
+               <button>set</button></form>"#, esc(&d.id), esc(current)));
+    }
     page(&d.hostname, &body).into_response()
+}
+
+fn printers_html(report: Option<&Value>) -> String {
+    let Some(v) = report else { return String::new() };
+    let Some(printers) = v.get("printers").and_then(Value::as_array) else { return String::new() };
+    if printers.is_empty() { return String::new() }
+    let mut rows = String::new();
+    for p in printers {
+        let name = p.get("name").and_then(Value::as_str).unwrap_or("printer");
+        let status = p.get("status").and_then(Value::as_str).unwrap_or("unknown");
+        rows.push_str(&format!("<tr><th>{}</th><td>{}</td></tr>", esc(name), esc(status)));
+    }
+    format!("<h3>printers</h3><table><tbody>{rows}</tbody></table>")
 }
 
 /// one small facts table out of the latest report
@@ -609,6 +639,84 @@ fn iso_day(day: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// GET /people - the family: each person with their machines and those
+/// machines' printers. the support site's people page, for homebeat
+pub async fn people(State(app): State<App>, headers: HeaderMap) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let devices = app.store.list_devices();
+    let mut body = String::new();
+    for (id, name, note) in app.store.list_people() {
+        let mut machines = String::new();
+        for d in devices.iter().filter(|d| d.person_name.as_deref() == Some(name.as_str())) {
+            let who = if d.hostname.is_empty() { &d.id } else { &d.hostname };
+            let printers: Vec<String> = app.store.latest_checkin(&d.id)
+                .and_then(|(_, data, _)| serde_json::from_str::<Value>(&data).ok())
+                .and_then(|v| v.get("printers").and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|p| p.get("name").and_then(Value::as_str).map(|n| {
+                    let status = p.get("status").and_then(Value::as_str).unwrap_or("unknown");
+                    format!("{} ({})", esc(n), esc(status))
+                })).collect();
+            let printer_line = if printers.is_empty() { String::new() }
+                else { format!("<br>printers: {}", printers.join(", ")) };
+            machines.push_str(&format!(
+                r#"<li><a href="/devices/{}">{}</a>{}</li>"#, esc(&d.id), esc(who), printer_line));
+        }
+        if machines.is_empty() {
+            machines = "<li class=\"loc\">no machines yet</li>".into();
+        }
+        body.push_str(&format!(
+            r#"<h2>{}</h2><p>{} <form method="post" action="/people/{id}/delete"><button>remove</button></form></p><ul>{machines}</ul>"#,
+            esc(&name), esc(&note)));
+    }
+    body.push_str(&format!(
+        r#"<form method="post" action="/people"><input name="name" placeholder="name" maxlength="60">\
+           <input name="note" placeholder="a note (isp, router, anything)" maxlength="120">\
+           <button>add a person</button></form><p><a href="/">back to computers</a></p>"#));
+    page("people", &body).into_response()
+}
+
+/// POST /people - add one. the name is the key everything else hangs off
+pub async fn add_person(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let raw = String::from_utf8_lossy(&body).to_string();
+    let _ = app.store.add_person(api::now_epoch(),
+        &form_value(&raw, "name"), &form_value(&raw, "note"));
+    Redirect::to("/people").into_response()
+}
+
+/// POST /people/{id}/delete - the person goes, their machines stay
+/// (person_id clears itself through ON DELETE SET NULL)
+pub async fn delete_person(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let _ = app.store.delete_person(id.parse::<i64>().unwrap_or(0));
+    Redirect::to("/people").into_response()
+}
+
+/// POST /devices/{id}/person - whose machine. an unknown name is a
+/// no-op bounce back, same deal as the group form
+pub async fn set_device_person(State(app): State<App>, headers: HeaderMap,
+                               Path(id): Path<String>, body: Bytes) -> Response {
+    if let Some(r) = require_admin(&app, &headers) {
+        return r;
+    }
+    let raw = String::from_utf8_lossy(&body).to_string();
+    let person = form_value(&raw, "person");
+    if person.trim().is_empty() {
+        app.store.clear_device_person(&id);
+    } else {
+        app.store.set_device_person(&id, &person);
+    }
+    Redirect::to(&format!("/devices/{id}")).into_response()
 }
 
 fn age(secs: f64) -> String {
@@ -940,5 +1048,65 @@ mod tests {
         assert_eq!(iso_day(0), "1970-01-01");
         // 2026-11-25
         assert_eq!(iso_day(20_782), "2026-11-25");
+    }
+
+    #[tokio::test]
+    async fn a_person_owns_machines_and_the_page_shows_their_printers() {
+        let (store, _, _) = app_with(None);
+        let router = Router::new()
+            .route("/people", get(people).post(add_person))
+            .route("/people/{id}/delete", post(delete_person))
+            .route("/devices/{id}/person", post(set_device_person))
+            .route("/devices/{id}", get(device))
+            .with_state(App {
+                store: store.clone(),
+                rl: std::sync::Arc::new(RateLimits::default()),
+                admin_password: "test".into(),
+                ntfy_url: None,
+                auth: std::sync::Arc::new(crate::auth::Auth::new(None)),
+                trust_proxy: false,
+            });
+        // gated
+        let r = router.clone().oneshot(bare("GET", "/people", &[])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // add mom, the way the form posts
+        let add = router.clone().oneshot(
+            Request::builder().method("POST").uri("/people")
+                .header("authorization", AUTH)
+                .body(Body::from("name=mom&note=isp is comcast")).unwrap()).await.unwrap();
+        assert_eq!(add.status(), StatusCode::SEE_OTHER);
+        let (id, _) = store.register_agent_device(0.0, "mom-laptop", "mac", "macOS 15", "0.1").unwrap();
+        store.add_checkin(&id,
+            r#"{"hostname":"mom-laptop","os":{"platform":"mac"},"printers":[{"name":"OfficeJet","status":"offline"}]}"#,
+            "[]", "amber", 100.0);
+        // assign the laptop to mom
+        let set = router.clone().oneshot(
+            Request::builder().method("POST").uri(format!("/devices/{id}/person"))
+                .header("authorization", AUTH)
+                .body(Body::from("person=mom")).unwrap()).await.unwrap();
+        assert_eq!(set.status(), StatusCode::SEE_OTHER);
+        assert_eq!(store.device(&id).unwrap().person_name.as_deref(), Some("mom"));
+        // the people page names her machine and its printer state
+        let page = text(router.clone().oneshot(bare("GET", "/people",
+            &[("authorization", AUTH)])).await.unwrap()).await;
+        for needle in ["mom", "isp is comcast", "mom-laptop", "OfficeJet (offline)"] {
+            assert!(page.contains(needle), "people page missing {needle:?}");
+        }
+        // an unknown name is a no-op, an empty one clears
+        router.clone().oneshot(
+            Request::builder().method("POST").uri(format!("/devices/{id}/person"))
+                .header("authorization", AUTH)
+                .body(Body::from("person=nobody")).unwrap()).await.unwrap();
+        assert_eq!(store.device(&id).unwrap().person_name.as_deref(), Some("mom"));
+        router.clone().oneshot(
+            Request::builder().method("POST").uri(format!("/devices/{id}/person"))
+                .header("authorization", AUTH)
+                .body(Body::from("person=")).unwrap()).await.unwrap();
+        assert_eq!(store.device(&id).unwrap().person_name, None);
+        // removing the person leaves the machine
+        router.clone().oneshot(bare("POST", "/people/1/delete",
+            &[("authorization", AUTH)])).await.unwrap();
+        assert!(store.list_people().is_empty());
+        assert!(store.device(&id).is_some());
     }
 }

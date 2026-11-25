@@ -78,6 +78,12 @@ CREATE TABLE IF NOT EXISTS checkin_daily (
   worst TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (device_id, day)
 );
+CREATE TABLE IF NOT EXISTS people (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS channels (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL,
@@ -114,6 +120,7 @@ impl Store {
         let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0", []);
         let _ = db.execute("ALTER TABLE enroll_tokens ADD COLUMN budget INTEGER NOT NULL DEFAULT 5", []);
         let _ = db.execute("ALTER TABLE devices ADD COLUMN quiet_alerted INTEGER NOT NULL DEFAULT 0", []);
+        let _ = db.execute("ALTER TABLE devices ADD COLUMN person_id INTEGER REFERENCES people(id) ON DELETE SET NULL", []);
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
             .map_err(|e| e.to_string())?;
         Ok(Store { db: Mutex::new(db) })
@@ -366,14 +373,16 @@ impl Store {
     pub fn list_devices(&self) -> Vec<Device> {
         let db = self.db.lock().unwrap();
         let Ok(mut rows) = db.prepare(
-            "SELECT id, hostname, platform, os_name, agent_version, flags, last_light, last_checkin, \
-             group_name, quiet_alerted \
-             FROM devices ORDER BY (group_name = '') DESC, group_name, last_seen DESC") else { return vec![] };
+            "SELECT d.id, d.hostname, d.platform, d.os_name, d.agent_version, d.flags, d.last_light, \
+             d.last_checkin, d.group_name, d.quiet_alerted, p.name \
+             FROM devices d LEFT JOIN people p ON p.id = d.person_id \
+             ORDER BY (d.group_name = '') DESC, d.group_name, d.last_seen DESC") else { return vec![] };
         let Ok(iter) = rows.query_map([], |r| {
             Ok(Device {
                 id: r.get(0)?, hostname: r.get(1)?, platform: r.get(2)?, os_name: r.get(3)?,
                 agent_version: r.get(4)?, flags: r.get(5)?, light: r.get(6)?,
                 last_checkin: r.get(7)?, group_name: r.get(8)?, quiet_alerted: r.get::<_, i64>(9)? != 0,
+                person_name: r.get(10)?,
             })
         }) else { return vec![] };
         iter.flatten().collect()
@@ -383,12 +392,14 @@ impl Store {
     pub fn device(&self, id: &str) -> Option<Device> {
         let db = self.db.lock().unwrap();
         db.query_row(
-            "SELECT id, hostname, platform, os_name, agent_version, flags, last_light, last_checkin, \
-             group_name, quiet_alerted FROM devices WHERE id = ?1", [id], |r| {
+            "SELECT d.id, d.hostname, d.platform, d.os_name, d.agent_version, d.flags, d.last_light, \
+             d.last_checkin, d.group_name, d.quiet_alerted, p.name \
+             FROM devices d LEFT JOIN people p ON p.id = d.person_id WHERE d.id = ?1", [id], |r| {
             Ok(Device {
                 id: r.get(0)?, hostname: r.get(1)?, platform: r.get(2)?, os_name: r.get(3)?,
                 agent_version: r.get(4)?, flags: r.get(5)?, light: r.get(6)?,
                 last_checkin: r.get(7)?, group_name: r.get(8)?, quiet_alerted: r.get::<_, i64>(9)? != 0,
+                person_name: r.get(10)?,
             })
         }).ok()
     }
@@ -423,6 +434,52 @@ impl Store {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         }) else { return vec![] };
         iter.flatten().collect()
+    }
+
+    /// the admin's people. name is a short label, note is anything the
+    /// family wants to remember about them
+    pub fn add_person(&self, now: f64, name: &str, note: &str) -> Result<i64, String> {
+        let name: String = name.trim().chars().take(60).collect();
+        if name.is_empty() {
+            return Err("a person needs a name".into());
+        }
+        let db = self.db.lock().unwrap();
+        db.execute("INSERT INTO people(name, note, created) VALUES(?1, ?2, ?3)",
+                   rusqlite::params![name, note.trim(), now])
+            .map_err(|e| e.to_string())?;
+        Ok(db.last_insert_rowid())
+    }
+
+    pub fn list_people(&self) -> Vec<(i64, String, String)> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut rows) = db.prepare("SELECT id, name, note FROM people ORDER BY name") else { return vec![] };
+        let Ok(iter) = rows.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        }) else { return vec![] };
+        iter.flatten().collect()
+    }
+
+    pub fn delete_person(&self, id: i64) -> bool {
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM people WHERE id = ?1", [id])
+            .map(|n| n > 0).unwrap_or(false)
+    }
+
+    /// whose machine is this. empty clears it; an unknown person name is a
+    /// no-op bounce, same as the group form
+    pub fn set_device_person(&self, device_id: &str, person: &str) -> bool {
+        let db = self.db.lock().unwrap();
+        let id: Option<i64> = db.query_row("SELECT id FROM people WHERE name = ?1",
+                                           [person.trim()], |r| r.get(0)).ok();
+        let Some(id) = id else { return false };
+        db.execute("UPDATE devices SET person_id = ?1 WHERE id = ?2",
+                   rusqlite::params![id, device_id])
+            .map(|n| n > 0).unwrap_or(false)
+    }
+
+    pub fn clear_device_person(&self, device_id: &str) {
+        let db = self.db.lock().unwrap();
+        let _ = db.execute("UPDATE devices SET person_id = NULL WHERE id = ?1", [device_id]);
     }
 
     /// where state-change pings go. one row per target, so a family can
@@ -498,6 +555,8 @@ pub struct Device {
     pub group_name: String,
     /// has the quiet watcher already pinged about this machine's silence
     pub quiet_alerted: bool,
+    /// whose machine this is, when the admin has said
+    pub person_name: Option<String>,
 }
 
 #[derive(Clone)]

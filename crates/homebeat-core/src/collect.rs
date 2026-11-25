@@ -21,6 +21,7 @@ pub const HARDWARE_EVERY: Duration = Duration::from_secs(24 * 3600);
 pub const STARTUP_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const NETWORK_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const PENDING_REBOOT_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub const PRINTERS_EVERY: Duration = Duration::from_secs(6 * 3600);
 
 /// last-known values per category, reused until their window expires.
 /// lives in the daemon process: a restart collects everything once, which
@@ -37,6 +38,7 @@ pub struct Cache {
     startup: Option<(Instant, Value)>,
     network: Option<(Instant, Value)>,
     pending_reboot: Option<(Instant, Value)>,
+    printers: Option<(Instant, Value)>,
 }
 
 fn slot(slot: &mut Option<(Instant, Value)>, every: Duration, collect: impl FnOnce() -> Value) -> Value {
@@ -80,6 +82,7 @@ pub fn checkin_body_with(cache: &mut Cache) -> Value {
         "apps": slot(&mut cache.apps, APPS_EVERY, crate::apps::collect),
         "startup": slot(&mut cache.startup, STARTUP_EVERY, crate::startup::collect),
         "network": slot(&mut cache.network, NETWORK_EVERY, crate::network::collect),
+        "printers": slot(&mut cache.printers, PRINTERS_EVERY, crate::printers::collect),
         "agent": agent_self(),
     })
 }
@@ -464,7 +467,9 @@ fn disks() -> Value {
                 "kind": fstype,
                 "size_gb": size / 1_048_576.0,
                 "free_gb": free / 1_048_576.0,
-                "health": null,
+                // smartctl's own word where smartmontools is installed;
+                // absent is null, an honest unknown, never "fine"
+                "health": smart_health(cols[0]),
             }));
         }
     }
@@ -497,6 +502,44 @@ fn real_mounts(mounts: &str) -> Vec<(String, &str)> {
         out.push((mount.to_string(), fstype));
     }
     out
+}
+
+/// smartctl's verdict, if the drive can speak for itself. exit codes are
+/// messy in smartctl (bit flags), so the text is the source of truth
+#[cfg(target_os = "linux")]
+fn smart_health(dev: &str) -> Value {
+    let out = Command::new("smartctl").args(["-H", dev]).output();
+    let text = match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+        Err(_) => return Value::Null,
+    };
+    match smart_health_from(&text) {
+        Some(h) => Value::String(h),
+        None => Value::Null,
+    }
+}
+
+/// testable: the two shapes smartctl prints - nvme's "SMART Health
+/// Status: OK" and the classic "result: PASSED"
+#[cfg(target_os = "linux")]
+fn smart_health_from(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("SMART Health Status:") {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.chars().take(60).collect());
+            }
+        }
+        if line.contains("overall-health self-assessment") {
+            if let Some((_, v)) = line.rsplit_once(": ") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v.chars().take(60).collect());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn now_epoch() -> u64 {
@@ -582,6 +625,15 @@ mod tests {
         if cfg!(any(target_os = "macos", target_os = "linux")) {
             assert!(body["account"].is_object());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn smartctl_verdicts_come_out_of_both_shapes() {
+        assert_eq!(smart_health_from("SMART Health Status: OK").as_deref(), Some("OK"));
+        assert_eq!(smart_health_from("SMART overall-health self-assessment test result: PASSED").as_deref(),
+                   Some("PASSED"));
+        assert_eq!(smart_health_from("nothing useful"), None);
     }
 }
 

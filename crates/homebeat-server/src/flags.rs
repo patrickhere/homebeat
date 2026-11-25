@@ -41,6 +41,14 @@ pub fn compute_flags(data: &Value, now: f64) -> Vec<Flag> {
         out.push(Flag { level: "amber", text: "waiting for a restart".into() });
     }
 
+    for p in data.get("printers").and_then(Value::as_array).into_iter().flatten() {
+        if p.get("status").and_then(Value::as_str) == Some("offline") {
+            let name = p.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
+                .unwrap_or("printer").to_string();
+            out.push(Flag { level: "amber", text: format!("printer {name} is offline") });
+        }
+    }
+
     if data.pointer("/os/platform").and_then(Value::as_str) == Some("windows") {
         if let Some(build) = windows_build(data) {
             if build < 22000 {
@@ -170,5 +178,15 @@ mod tests {
         assert_eq!(iso_to_epoch(Some("2026-11-25T04:05:06Z")), Some(1_795_579_506.0));
         assert_eq!(iso_to_epoch(Some("1970-01-01T00:00:00Z")), Some(0.0));
         assert_eq!(iso_to_epoch(Some("not a date")), None);
+    }
+
+    #[test]
+    fn an_offline_printer_is_amber_and_a_ready_one_is_nothing() {
+        let body = json!({ "printers": [
+            { "name": "OfficeJet", "status": "offline" },
+            { "name": "Laser", "status": "ready" }] });
+        let flags = compute_flags(&body, 0.0);
+        let texts: Vec<&str> = flags.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(texts, vec!["printer OfficeJet is offline"]);
     }
 }

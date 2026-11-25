@@ -505,6 +505,33 @@
     }
    }
   },
+  "printers": {
+   "description": "the family's printers, by name and whether they answer. never what is being printed.",
+   "type": [
+    "array",
+    "null"
+   ],
+   "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 120
+     },
+     "status": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 40
+     }
+    }
+   }
+  },
   "agent": {
    "description": {
     "type": [

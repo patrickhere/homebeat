@@ -11,6 +11,7 @@ pub mod collect;
 pub mod hardware;
 pub mod identity;
 pub mod network;
+pub mod printers;
 pub mod security;
 pub mod service;
 pub mod startup;
