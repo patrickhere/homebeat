@@ -56,25 +56,48 @@ pub async fn enroll(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     }
 }
 
-/// POST /api/checkin - the heartbeat, device auth, flags computed server-side
-pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let ip = ip_of(&headers, app.trust_proxy);
+fn device_credentials(app: &App, headers: &HeaderMap) -> Result<(String, i64), Response> {
+    let ip = ip_of(headers, app.trust_proxy);
     let device_id = headers.get("x-device-id").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
     let secret = headers.get("x-device-secret").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
     // no credentials at all is a lost agent, not a stolen id: its own
     // message, so a family machine's logs say the right thing
     if device_id.is_empty() || secret.is_empty() {
-        return err(StatusCode::UNAUTHORIZED, "no device credentials sent");
+        return Err(err(StatusCode::UNAUTHORIZED, "no device credentials sent"));
     }
     let Some(interval) = app.store.auth_device(&device_id, &secret) else {
         if app.rl.over(&format!("checkin-bad:{ip}"), 20) {
-            return err(StatusCode::TOO_MANY_REQUESTS, "too many bad check-ins, try again in an hour");
+            return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many bad check-ins, try again in an hour"));
         }
-        return err(StatusCode::FORBIDDEN, "this device id belongs to another computer");
+        return Err(err(StatusCode::FORBIDDEN, "this device id belongs to another computer"));
     };
     if app.rl.over(&format!("checkin:{device_id}"), 120) {
-        return err(StatusCode::TOO_MANY_REQUESTS, "too many check-ins, try again in an hour");
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many check-ins, try again in an hour"));
     }
+    Ok((device_id, interval))
+}
+
+pub async fn update_gate(State(app): State<App>, headers: HeaderMap) -> Response {
+    let (id, _) = match device_credentials(&app, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    match app.store.update_gate(&id) {
+        Ok(gate) => Json(json!({"update_gate": gate})).into_response(),
+        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "release gate unavailable"),
+    }
+}
+
+/// POST /api/checkin - the heartbeat, device auth, flags computed server-side
+pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let (device_id, interval) = match device_credentials(&app, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    let gate = match app.store.update_gate(&device_id) {
+        Ok(gate) => gate,
+        Err(_) => return err(StatusCode::SERVICE_UNAVAILABLE, "release gate unavailable"),
+    };
     // apps and startup are snapshots, not per-checkin history: the full
     // apps list is hundreds of kb, and storing it in every check-in row
     // would balloon the db. the device carries the latest copy (shown on
@@ -119,10 +142,12 @@ pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
         _ => (false, false),
     };
     let stripped = serde_json::to_string(&data).unwrap_or_else(|_| String::from_utf8_lossy(&body).to_string());
-    app.store.add_checkin(&device_id, &stripped, &flags_json, light, now);
     for (kind, v) in snapshots {
-        app.store.set_snapshot(&device_id, kind, &v.to_string(), now);
+        if app.store.set_snapshot(&device_id, kind, &v.to_string(), now).is_err() {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "could not save the inventory");
+        }
     }
+    app.store.add_checkin(&device_id, &stripped, &flags_json, light, now);
     app.store.prune(now);
     if got_worse || was_offline {
         let who = data.get("hostname").and_then(Value::as_str).filter(|s| !s.is_empty())
@@ -136,7 +161,7 @@ pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
         "checkin_interval": interval.clamp(store::CHECKIN_MIN, store::CHECKIN_MAX),
         // the staged rollout gate: the newest version this machine's
         // channel may run. absent means no ceiling
-        "update_gate": app.store.update_gate(&device_id),
+        "update_gate": gate,
     }))).into_response()
 }
 
@@ -186,6 +211,7 @@ mod tests {
             trust_proxy: false,
         };
         let router = Router::new()
+            .route("/api/update-gate", axum::routing::post(update_gate))
             .route("/api/enroll", axum::routing::post(enroll))
             .route("/api/checkin", axum::routing::post(checkin))
             .with_state(app.clone());
@@ -247,6 +273,8 @@ mod tests {
     async fn the_checkin_answer_carries_the_rollout_gate() {
         let (app, router) = api().await;
         let (id, secret) = app.store.register_agent_device(0.0, "gated", "linux", "Debian", "0.1").unwrap();
+        let denied = router.clone().oneshot(req("POST", "/api/update-gate", &[], "")).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         // no gate set: the answer has no ceiling
         let back = router.clone().oneshot(req("POST", "/api/checkin",
             &[("x-device-id", &id), ("x-device-secret", &secret)],
@@ -261,5 +289,10 @@ mod tests {
             r#"{"schema":1,"os":{"platform":"linux"}}"#)).await.unwrap();
         let v: Value = serde_json::from_slice(&axum::body::to_bytes(back.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(v["update_gate"], "0.2.0");
+        let back = router.clone().oneshot(req("POST", "/api/update-gate",
+            &[("x-device-id", &id), ("x-device-secret", &secret)], "")).await.unwrap();
+        assert_eq!(back.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(back.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["update_gate"], "0.2.0");
     }
 }

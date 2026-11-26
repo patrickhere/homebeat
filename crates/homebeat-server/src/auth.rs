@@ -25,9 +25,7 @@ pub struct Oidc {
     pub client_secret: String,
     /// where the issuer sends the browser back: {base}/callback
     pub redirect_url: String,
-    /// who may log in (emails or usernames, from HOMEBEAT_OIDC_ALLOWED).
-    /// empty means the provider's own restriction is the only gate - fine
-    /// behind a pocket id group rule, not fine at a public flip
+    /// verified email addresses allowed to open the admin panel.
     pub allowed: Vec<String>,
 }
 
@@ -72,10 +70,11 @@ impl Auth {
         pending.retain(|_, (_, exp)| *exp > now);
         pending.insert(state.clone(), (verifier, now + LOGIN_WINDOW));
         Ok(format!(
-            "{}?client_id={}&redirect_uri={}&response_type=code&scope=openid&state={}&code_challenge={}&code_challenge_method=S256",
+            "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
             end.authorization,
             urlencode(&oidc.client_id),
             urlencode(&oidc.redirect_url),
+            urlencode("openid email"),
             state,
             challenge))
     }
@@ -113,17 +112,9 @@ impl Auth {
             .map_err(|e| format!("the login provider said no: {e}"))?
             .body_mut().read_json::<serde_json::Value>()
             .map_err(|e| format!("the login provider's answer was not json: {e}"))?;
-        // the allow-list is the server's own gate: fail closed, so an
-        // issuer that authenticates the whole world (google) cannot make
-        // every account an admin. the claims are decoded, not
-        // signature-verified - see the module note
-        if !oidc.allowed.is_empty() {
-            let claims = resp.get("id_token").and_then(|t| t.as_str())
-                .and_then(id_token_claims)
-                .unwrap_or(serde_json::Value::Null);
-            if !allowed_by(&oidc.allowed, &claims) {
-                return Err("this account is not on homebeat's admin list".into());
-            }
+        let claims = resp.get("id_token").and_then(|t| t.as_str()).and_then(id_token_claims);
+        if !claims.as_ref().is_some_and(|c| allowed_by(&oidc.allowed, c)) {
+            return Err("this account is not on homebeat's admin list".into());
         }
         let session = random_hex(32);
         self.sessions.lock().unwrap()
@@ -194,13 +185,10 @@ fn id_token_claims(token: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// does one of the admin's names match the claims? sub, username or
-/// email all count, so the list can hold whichever the admin knows
 fn allowed_by(allowed: &[String], claims: &serde_json::Value) -> bool {
-    ["sub", "preferred_username", "email"].iter().any(|key| {
-        claims.get(key).and_then(|x| x.as_str())
-            .is_some_and(|v| allowed.iter().any(|a| a.eq_ignore_ascii_case(v)))
-    })
+    claims["email_verified"].as_bool() == Some(true)
+        && claims["email"].as_str().is_some_and(|email|
+            !email.is_empty() && allowed.iter().any(|a| a.eq_ignore_ascii_case(email)))
 }
 
 /// the one escape both flow urls need: client id and redirect url can
@@ -253,20 +241,21 @@ mod tests {
     }
 
     #[test]
-    fn the_allow_list_matches_email_username_or_sub() {
-        let claims: serde_json::Value = serde_json::json!({
-            "sub": "8b27", "preferred_username": "patrick", "email": "p@hartforge.dev"
-        });
-        let list = vec!["p@hartforge.dev".to_string()];
-        assert!(allowed_by(&list, &claims));
-        let list = vec!["Patrick".to_string()];
-        assert!(allowed_by(&list, &claims), "username match should be case-insensitive");
-        let list = vec!["8b27".to_string()];
-        assert!(allowed_by(&list, &claims));
-        let list = vec!["someone-else".to_string()];
-        assert!(!allowed_by(&list, &claims));
-        // no claims at all: nobody is on the list
-        assert!(!allowed_by(&list, &serde_json::Value::Null));
+    fn only_a_listed_verified_email_can_open_the_panel() {
+        use serde_json::json;
+        let list = vec!["admin@example.org".into()];
+        let verified = json!({"email":"Admin@example.org","email_verified":true});
+        assert!(allowed_by(&list, &verified));
+        assert!(!allowed_by(&[], &verified));
+        for claims in [
+            json!({"email":"admin@example.org"}),
+            json!({"email":"admin@example.org","email_verified":false}),
+            json!({"email":"admin@example.org","email_verified":"true"}),
+            json!({"sub":"admin@example.org","preferred_username":"admin@example.org",
+                   "email":"elsewhere@example.org","email_verified":true}),
+        ] {
+            assert!(!allowed_by(&list, &claims));
+        }
     }
 
     #[test]

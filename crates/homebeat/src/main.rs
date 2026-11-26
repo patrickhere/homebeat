@@ -152,35 +152,34 @@ fn daemon() -> ExitCode {
         .map(|v| v.clamp(2, 86400));
     let mut interval = pinned.unwrap_or(900);
     let mut cache = homebeat_core::collect::Cache::default();
-    // self-update: checked once a day, never blocking a check-in for long
-    let mut last_update_check = std::time::Instant::now();
+    // check after the first successful check-in, then once a day.
+    let mut last_update_check: Option<std::time::Instant> = None;
     eprintln!("homebeat daemon: checking in to {}", config.server_url);
-    // the staged rollout gate, learned from each check-in: the newest
-    // version this machine's channel may run. none means no ceiling
-    let mut update_gate: Option<String> = None;
     loop {
         let body = homebeat_core::collect::checkin_body_with(&mut cache);
-        match homebeat_core::client::checkin(&config.server_url, &identity.device_id,
-                                             &identity.device_secret, body) {
+        let reply = homebeat_core::client::checkin(&config.server_url, &identity.device_id,
+                                                   &identity.device_secret, body);
+        match &reply {
             Ok(out) => {
                 if pinned.is_none() {
                     if let Some(i) = out["checkin_interval"].as_u64() {
                         interval = i.clamp(300, 86400);
                     }
                 }
-                update_gate = out["update_gate"].as_str().map(String::from);
+                cache.acknowledge_checkin();
             }
             Err(e) => eprintln!("check-in failed: {e}"),
         }
-        if last_update_check.elapsed() >= std::time::Duration::from_secs(24 * 3600) {
-            last_update_check = std::time::Instant::now();
+        let due = last_update_check.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(24 * 3600));
+        if let Some(gate) = reply.ok().filter(|_| due).and_then(|out| homebeat_core::client::gate_from(&out).ok()) {
+            last_update_check = Some(std::time::Instant::now());
             let url = env::var("HOMEBEAT_MANIFEST_URL")
                 .unwrap_or_else(|_| homebeat_core::update::MANIFEST_URL.into());
             if let Ok(homebeat_core::update::Update::Available { version, url: artifact, sha256 }) =
                    homebeat_core::update::check(&url, homebeat_core::VERSION) {
                 // the channel's ceiling decides before anything downloads:
                 // a held-back machine costs nothing and says so once a day
-                let held = match &update_gate {
+                let held = match gate.as_deref() {
                     Some(gate) if !version_at_most(&version, gate) => {
                         eprintln!("update to {version} is held back: this machine's channel is gated at {gate}");
                         true
@@ -188,13 +187,21 @@ fn daemon() -> ExitCode {
                     _ => false,
                 };
                 if !held {
-                    if let Ok(bytes) = homebeat_core::update::download(&artifact, &sha256) {
-                        if homebeat_core::update::install(&bytes).is_ok() {
-                            homebeat_core::update::record_update(&version);
-                            eprintln!("updated to {version}; restarting into it");
-                            // keepalive services restart us into the new binary
-                            return ExitCode::SUCCESS;
+                    let installed = homebeat_core::update::download(&artifact, &sha256)
+                        .and_then(|bytes| homebeat_core::update::install(&bytes));
+                    match installed {
+                        Ok(path) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::process::CommandExt;
+                                homebeat_core::update::record_update(&version);
+                                let err = std::process::Command::new(path).arg("daemon").exec();
+                                eprintln!("could not restart into {version}: {err}");
+                            }
+                            #[cfg(windows)]
+                            eprintln!("update {version} is staged for the next reboot of {path}");
                         }
+                        Err(e) => eprintln!("update to {version} failed: {e}"),
                     }
                 }
             }
@@ -224,10 +231,10 @@ fn unix_now() -> u64 {
 /// "0.2.0" <= "0.10.0", numerically per dot, missing parts are zero.
 /// this is the whole semver machinery a family updater needs
 fn version_at_most(v: &str, gate: &str) -> bool {
-    let parts = |s: &str| s.trim_start_matches('v').split('.')
-        .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
-        .map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<u64>>();
-    let (a, b) = (parts(v), parts(gate));
+    let parts = |s: &str| -> Option<Vec<u64>> {
+        s.strip_prefix('v').unwrap_or(s).split('.').map(|p| p.parse::<u64>().ok()).collect()
+    };
+    let (Some(a), Some(b)) = (parts(v), parts(gate)) else { return false };
     for i in 0..a.len().max(b.len()) {
         let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
         if x != y {
@@ -235,6 +242,13 @@ fn version_at_most(v: &str, gate: &str) -> bool {
         }
     }
     true
+}
+
+fn current_update_gate() -> Result<Option<String>, String> {
+    let dir = homebeat_core::state_dir()?;
+    let config = homebeat_core::identity::Config::load(&dir)?;
+    let id = homebeat_core::identity::Identity::load(&dir)?;
+    homebeat_core::client::update_gate(&config.server_url, &id.device_id, &id.device_secret)
 }
 
 /// look for a signed update, verify it, put it in place. run by hand or by
@@ -249,15 +263,29 @@ fn update() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(homebeat_core::update::Update::Available { version, url: artifact, sha256 }) => {
+            let gate = match current_update_gate() {
+                Ok(gate) => gate,
+                Err(e) => return fail(e),
+            };
+            if let Some(gate) = gate {
+                if !version_at_most(&version, &gate) {
+                    println!("update to {version} is held back at {gate}");
+                    return ExitCode::SUCCESS;
+                }
+            }
             let bytes = match homebeat_core::update::download(&artifact, &sha256) {
                 Ok(b) => b,
                 Err(e) => return fail(format!("update to {version} failed: {e}")),
             };
             match homebeat_core::update::install(&bytes) {
                 Ok(path) => {
-                    homebeat_core::update::record_update(&version);
-                    println!("updated to {version}. the new binary sits at {path}; \
-                              a restart (or the service doing it for you) runs it");
+                    #[cfg(unix)]
+                    {
+                        homebeat_core::update::record_update(&version);
+                        println!("installed {version} at {path}. restart the agent to run it");
+                    }
+                    #[cfg(windows)]
+                    println!("update {version} will replace {path} at the next reboot");
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(format!("update to {version} failed: {e}")),
@@ -540,8 +568,8 @@ mod tests {
         assert!(!version_at_most("0.10.0", "0.2.0"));
         assert!(version_at_most("0.2", "0.2.1"));
         assert!(!version_at_most("1.0.0", "0.9.9"));
-        // a non-numeric gate part reads as zero, never as "bigger"
         assert!(!version_at_most("1.0.0", "banana"));
+        assert!(!version_at_most("0.1.0", "9x"));
     }
     #[test]
     fn durations_read_like_a_person() {

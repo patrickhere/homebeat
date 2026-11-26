@@ -72,30 +72,33 @@ fn platform() -> Value {
 /// exact walk checkup.ps1 proved out
 #[cfg(target_os = "windows")]
 fn platform() -> Value {
-    let script = r#"
+    let script = concat!(include_str!("windows_profiles.ps1"), r#"
 $startup = @()
-foreach ($rk in @(
-    @('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'startup item (you)'),
-    @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'startup item (everyone)'),
-    @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', 'runs once (everyone)'),
-    @('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', 'runs once (you)'))) {
-    $p = Get-ItemProperty $rk[0] -ErrorAction SilentlyContinue
-    if ($p) {
-        foreach ($n in $p.PSObject.Properties.Name) {
-            if ($n -notmatch '^PS') { $startup += [ordered]@{ name = [string]$n; location = $rk[1] } }
+$locations = @(@{Root='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'; Who='everyone';
+                 Folder=[Environment]::GetFolderPath('CommonStartup')})
+foreach ($person in $profiles) {
+    $locations += @{Root="Registry::HKEY_USERS\$($person.SID)\Software\Microsoft\Windows\CurrentVersion"; Who='you';
+                    Folder=(Join-Path $person.LocalPath 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup')}
+}
+foreach ($location in $locations) {
+    foreach ($key in 'Run','RunOnce') {
+        $item = Get-Item -LiteralPath ($location.Root + '\' + $key) -ErrorAction SilentlyContinue
+        if (!$item) { continue }
+        $label = if ($key -eq 'Run') { 'startup item' } else { 'runs once' }
+        foreach ($name in $item.GetValueNames()) {
+            if ($name) { $startup += @{name=$name; location="$label ($($location.Who))"} }
         }
     }
-}
-foreach ($folder in @(
-    @([Environment]::GetFolderPath('Startup'), 'startup folder (you)'),
-    @([Environment]::GetFolderPath('CommonStartup'), 'startup folder (everyone)'))) {
-    foreach ($f in Get-ChildItem $folder[0] -ErrorAction SilentlyContinue) {
-        if ($f.Name -ne 'desktop.ini') { $startup += [ordered]@{ name = [string]$f.BaseName; location = $folder[1] } }
+    if ([string]::IsNullOrWhiteSpace($location.Folder)) { continue }
+    foreach ($f in Get-ChildItem -File -LiteralPath $location.Folder -ErrorAction SilentlyContinue) {
+        if ($f.Name -ne 'desktop.ini') {
+            $startup += @{name=$f.BaseName; location="startup folder ($($location.Who))"}
+        }
     }
 }
 $startup = $startup | Select-Object -First 500
 if ($startup) { ConvertTo-Json -Compress -InputObject $startup } else { '[]' }
-"#;
+"#);
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script]).output();
     let data: Value = match out {

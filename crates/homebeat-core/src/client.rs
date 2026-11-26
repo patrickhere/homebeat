@@ -11,6 +11,20 @@ pub fn checkin(server_url: &str, device_id: &str, secret: &str, body: Value) -> 
          &[("X-Device-Id", device_id), ("X-Device-Secret", secret)], body)
 }
 
+pub fn update_gate(server_url: &str, device_id: &str, secret: &str) -> Result<Option<String>, String> {
+    let reply = post(server_url, "/api/update-gate",
+        &[("X-Device-Id", device_id), ("X-Device-Secret", secret)], Value::Null)?;
+    gate_from(&reply)
+}
+
+pub fn gate_from(reply: &Value) -> Result<Option<String>, String> {
+    match reply.get("update_gate") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(gate)) => Ok(Some(gate.clone())),
+        _ => Err("the server did not return a release gate".into()),
+    }
+}
+
 fn post(server_url: &str, path: &str, headers: &[(&str, &str)], body: Value) -> Result<Value, String> {
     // every status comes back as a response: the server's own error text
     // ("bad enroll token") beats a bare "http 401"

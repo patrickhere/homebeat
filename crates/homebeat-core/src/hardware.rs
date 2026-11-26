@@ -37,7 +37,7 @@ fn platform() -> Value {
         "model": if model.is_empty() { Value::Null } else { Value::String(model) },
         "serial": str_or_null("serial_number"),
         "cpu": hw.get("chip_type").or_else(|| hw.get("cpu_type"))
-            .and_then(Value::as_str).map(|s| cut(s, 160)),
+            .and_then(Value::as_str).map(|s| cut(s.trim(), 160)),
         "memory_gb": memory,
     })
 }
@@ -122,7 +122,7 @@ $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
         _ => return Value::Null,
     };
     let text = |k: &str| data.get(k).and_then(Value::as_str)
-        .map(|s| cut(s, 160)).filter(|s| !s.is_empty()).map(Value::String)
+        .map(|s| cut(s.trim(), 160)).filter(|s| !s.is_empty()).map(Value::String)
         .unwrap_or(Value::Null);
     json!({
         "manufacturer": text("manufacturer"),

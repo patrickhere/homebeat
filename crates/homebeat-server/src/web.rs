@@ -153,7 +153,7 @@ fn tokens_page(app: &App, fresh: Option<&str>, _error: &str) -> Response {
     // empty means "no ceiling", the default before any release ships
     let (stable, canary) = app.store.rollout_versions();
     let set_field = |name: &str, v: &Option<String>| format!(
-        r#"<form method="post" action="/rollout"><input type="hidden" name="channel" value="{name}">\
+        r#"<form method="post" action="/rollout"><input type="hidden" name="channel" value="{name}">
            <input name="version" value="{}" placeholder="no ceiling" maxlength="20"> {name} <button>set</button></form>"#,
         esc(v.as_deref().unwrap_or("")));
     let rollout = format!(r#"<p>release gates: {} {}</p>"#,
@@ -258,6 +258,9 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
 /// to the provider. public on purpose: it is the door, it cannot be
 /// behind itself
 pub async fn login(State(app): State<App>) -> Response {
+    if app.auth.oidc.is_none() {
+        return admin_challenge();
+    }
     let auth = app.auth.clone();
     match tokio::task::spawn_blocking(move || auth.login_redirect()).await {
         Ok(Ok(url)) => Redirect::to(&url).into_response(),
@@ -286,8 +289,7 @@ pub async fn callback(State(app): State<App>, uri: axum::http::Uri) -> Response 
         Ok(session) => {
             // Secure rides along whenever the panel is reached over
             // https, which the declared base url decides
-            let secure = app.auth.oidc.as_ref()
-                .is_some_and(|o| o.redirect_url.starts_with("https"));
+            let secure = secure_cookie(&app);
             let mut r = Redirect::to("/").into_response();
             r.headers_mut().insert(header::SET_COOKIE,
                 session_cookie_header(&session, secure).parse().unwrap());
@@ -299,9 +301,14 @@ pub async fn callback(State(app): State<App>, uri: axum::http::Uri) -> Response 
 
 /// the admin session cookie, built. Lax is the csrf guard for the form
 /// posts this session will be allowed to make
+fn secure_cookie(app: &App) -> bool {
+    app.auth.oidc.as_ref().and_then(|o| o.redirect_url.split_once("://"))
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+}
+
 fn session_cookie_header(session: &str, secure: bool) -> String {
     format!("hb_session={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
-            7 * 24 * 3600, if secure { "; Secure" } else { "" })
+            if session.is_empty() { 0 } else { 7 * 24 * 3600 }, if secure { "; Secure" } else { "" })
 }
 
 /// GET /logout - drop the session, back to the door
@@ -311,7 +318,7 @@ pub async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
     }
     let mut r = Redirect::to("/").into_response();
     r.headers_mut().insert(header::SET_COOKIE,
-        "hb_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".parse().unwrap());
+        session_cookie_header("", secure_cookie(&app)).parse().unwrap());
     r
 }
 
@@ -534,14 +541,14 @@ pub async fn device(State(app): State<App>, headers: HeaderMap, Path(id): Path<S
             r#"<option value="{}">{}</option>"#, esc(name), esc(name))).collect::<String>();
         let current = d.person_name.as_deref().unwrap_or("");
         body.push_str(&format!(
-            r#"<h2>whose computer</h2><form method="post" action="/devices/{}/person">\
-               <input name="person" value="{}" list="people" placeholder="person"><datalist id="people">{options}</datalist>\
+            r#"<h2>whose computer</h2><form method="post" action="/devices/{}/person">
+               <input name="person" value="{}" list="people" placeholder="person"><datalist id="people">{options}</datalist>
                <button>set</button></form>"#, esc(&d.id), esc(current)));
     }
     // the release channel: canary takes the new version first
     body.push_str(&format!(
-        r#"<h2>release channel</h2><form method="post" action="/devices/{}/channel">\
-           <input name="channel" value="{}" placeholder="stable or canary" maxlength="10">\
+        r#"<h2>release channel</h2><form method="post" action="/devices/{}/channel">
+           <input name="channel" value="{}" placeholder="stable or canary" maxlength="10">
            <button>set</button></form><p class="loc">a canary takes a new release first, when its gate opens</p>"#,
         esc(&d.id), esc(&d.update_channel)));
     page(&d.hostname, &body).into_response()
@@ -691,8 +698,8 @@ pub async fn people(State(app): State<App>, headers: HeaderMap) -> Response {
             esc(&name), esc(&note)));
     }
     body.push_str(&format!(
-        r#"<form method="post" action="/people"><input name="name" placeholder="name" maxlength="60">\
-           <input name="note" placeholder="a note (isp, router, anything)" maxlength="120">\
+        r#"<form method="post" action="/people"><input name="name" placeholder="name" maxlength="60">
+           <input name="note" placeholder="a note (isp, router, anything)" maxlength="120">
            <button>add a person</button></form><p><a href="/">back to computers</a></p>"#));
     page("people", &body).into_response()
 }
@@ -1059,8 +1066,8 @@ mod tests {
             "hardware":{"manufacturer":"Apple","model":"MacBook Air","memory_gb":8.0},
             "updates":{"pending":["Safari 18"],"last_installed":null}}"#;
         store.add_checkin(&id, body, r#"[{"level":"amber","text":"no backup set up"}]"#, "amber", 100.0);
-        store.set_snapshot(&id, "apps", r#"[{"name":"Safari","version":"18.0"}]"#, 100.0);
-        store.set_snapshot(&id, "startup", r#"[{"name":"com.example.agent","location":"login item"}]"#, 100.0);
+        store.set_snapshot(&id, "apps", r#"[{"name":"Safari","version":"18.0"}]"#, 100.0).unwrap();
+        store.set_snapshot(&id, "startup", r#"[{"name":"com.example.agent","location":"login item"}]"#, 100.0).unwrap();
         // gated like every admin page
         let r = router.clone().oneshot(bare("GET", &format!("/devices/{id}"), &[])).await.unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);

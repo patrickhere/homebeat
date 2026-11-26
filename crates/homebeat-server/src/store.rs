@@ -334,32 +334,27 @@ impl Store {
     /// raw check-ins live a week, then collapse into one row per device per
     /// day (count + worst light), kept 90 days.
     pub fn prune(&self, now: f64) {
-        let db = self.db.lock().unwrap();
-        let cutoff = now - 7.0 * 86400.0;
-        let Ok(mut rows) = db.prepare(
-            "SELECT device_id, CAST(ts / 86400 AS INTEGER) AS day, COUNT(*) AS n, flags \
-             FROM checkins WHERE ts < ?1 GROUP BY device_id, day") else { return };
-        let Ok(iter) = rows.query_map([cutoff], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
-        }) else { return };
-        let grouped: Vec<_> = iter.flatten().collect();
-        let rank = |l: &str| match l { "red" => 2, "amber" => 1, _ => 0 };
-        for (device_id, day, n, flags) in grouped {
-            let mut worst = "";
-            let Ok(list) = serde_json::from_str::<serde_json::Value>(&flags) else { continue };
-            for f in list.as_array().into_iter().flatten() {
-                let level = f.get("level").and_then(|x| x.as_str()).unwrap_or("");
-                if rank(level) > rank(worst) {
-                    worst = level;
-                }
-            }
-            let _ = db.execute(
-                "INSERT INTO checkin_daily(device_id, day, count, worst) VALUES(?1, ?2, ?3, ?4) \
-                 ON CONFLICT(device_id, day) DO UPDATE SET count = excluded.count, worst = excluded.worst",
-                rusqlite::params![device_id, day, n, worst]);
+        let mut db = self.db.lock().unwrap();
+        let result = (|| -> rusqlite::Result<()> {
+            let tx = db.transaction()?;
+            let cutoff = now - 7.0 * 86400.0;
+            tx.execute(
+                "INSERT INTO checkin_daily(device_id, day, count, worst)
+                 SELECT device_id, CAST(ts / 86400 AS INTEGER) AS day, COUNT(*),
+                    MAX(COALESCE((SELECT MAX(json_extract(value, '$.level'))
+                                  FROM json_each(checkins.flags)
+                                  WHERE json_extract(value, '$.level') IN ('red','amber')), ''))
+                 FROM checkins WHERE ts < ?1 GROUP BY device_id, day
+                 ON CONFLICT(device_id, day) DO UPDATE SET
+                    count = count + excluded.count, worst = MAX(worst, excluded.worst)",
+                [cutoff])?;
+            tx.execute("DELETE FROM checkins WHERE ts < ?1", [cutoff])?;
+            tx.execute("DELETE FROM checkin_daily WHERE day * 86400 < ?1", [now - 90.0 * 86400.0])?;
+            tx.commit()
+        })();
+        if let Err(e) = result {
+            eprintln!("could not roll up check-ins: {e}");
         }
-        let _ = db.execute("DELETE FROM checkins WHERE ts < ?1", [cutoff]);
-        let _ = db.execute("DELETE FROM checkin_daily WHERE day * 86400 < ?1", [now - 90.0 * 86400.0]);
     }
 
     /// a group label the admin sets on the dashboard ("family", "friends");
@@ -512,12 +507,13 @@ impl Store {
     /// the canary gate when the device is a canary, else the stable one.
     /// no gate set means the channel has no ceiling - the cautious
     /// default while only one release exists
-    pub fn update_gate(&self, device_id: &str) -> Option<String> {
+    pub fn update_gate(&self, device_id: &str) -> rusqlite::Result<Option<String>> {
         let db = self.db.lock().unwrap();
-        let channel: String = db.query_row("SELECT update_channel FROM devices WHERE id = ?1",
-                                           [device_id], |r| r.get(0)).unwrap_or_else(|_| "stable".into());
-        let key = if channel == "canary" { "rollout_canary_version" } else { "rollout_stable_version" };
-        self.meta(&db, key).filter(|v| !v.is_empty())
+        db.query_row(
+            "SELECT NULLIF(meta.v, '') FROM devices
+             LEFT JOIN meta ON meta.k = CASE devices.update_channel
+                WHEN 'canary' THEN 'rollout_canary_version' ELSE 'rollout_stable_version' END
+             WHERE devices.id = ?1", [device_id], |r| r.get(0))
     }
 
     /// the admin's gates, for the rollout form: (stable, canary)
@@ -578,12 +574,12 @@ impl Store {
 
     /// a device's latest heavy facts (apps, startup): one row per kind,
     /// replaced on every check-in that carries them
-    pub fn set_snapshot(&self, device_id: &str, kind: &str, data: &str, now: f64) {
+    pub fn set_snapshot(&self, device_id: &str, kind: &str, data: &str, now: f64) -> rusqlite::Result<usize> {
         let db = self.db.lock().unwrap();
-        let _ = db.execute(
+        db.execute(
             "INSERT INTO snapshots(device_id, kind, data, updated) VALUES(?1, ?2, ?3, ?4) \
              ON CONFLICT(device_id, kind) DO UPDATE SET data = excluded.data, updated = excluded.updated",
-            rusqlite::params![device_id, kind, data, now]);
+            rusqlite::params![device_id, kind, data, now])
     }
 
     pub fn snapshots(&self, device_id: &str) -> Vec<(String, String, f64)> {
@@ -807,6 +803,7 @@ mod tests {
         let (id, secret) = s.register_agent_device(0.0, "h", "mac", "macOS", "0.1").unwrap();
         assert!(s.auth_device(&id, &secret).is_some());
         let body = r#"{"schema":1,"hostname":"h","os":{"platform":"mac"}}"#;
+        s.add_checkin(&id, body, "[]", "", 900.0);
         for i in 0..5 {
             s.add_checkin(&id, body, r#"[{"level":"amber","text":"x"}]"#, "amber", 1000.0 + i as f64);
         }
@@ -815,6 +812,7 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].light, "amber");
         assert_eq!(d[0].flags, r#"[{"level":"amber","text":"x"}]"#);
+        s.prune(7.0 * 86400.0 + 1002.0);
         s.prune(7.0 * 86400.0 + 2000.0);
         let db = s.db.lock().unwrap();
         let raw: i64 = db.query_row("SELECT COUNT(*) FROM checkins", [], |r| r.get(0)).unwrap();
@@ -822,7 +820,7 @@ mod tests {
             "SELECT count, worst FROM checkin_daily WHERE device_id = ?1", [&id],
             |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(raw, 0);
-        assert_eq!((n, worst.as_str()), (5, "amber"));
+        assert_eq!((n, worst.as_str()), (6, "amber"));
     }
 
     #[test]
@@ -861,17 +859,17 @@ mod tests {
         let s = store();
         let (id, _) = s.register_agent_device(0.0, "h", "linux", "Debian", "0.1").unwrap();
         // no gates set: no ceiling, the default while one release exists
-        assert_eq!(s.update_gate(&id), None);
+        assert_eq!(s.update_gate(&id).unwrap(), None);
         s.set_rollout_version("stable", "0.1.0");
         s.set_rollout_version("canary", "0.2.0");
-        assert_eq!(s.update_gate(&id).as_deref(), Some("0.1.0"));
+        assert_eq!(s.update_gate(&id).unwrap().as_deref(), Some("0.1.0"));
         assert!(s.set_device_channel(&id, "canary"));
-        assert_eq!(s.update_gate(&id).as_deref(), Some("0.2.0"));
+        assert_eq!(s.update_gate(&id).unwrap().as_deref(), Some("0.2.0"));
         // unknown channel names never stick: cautious by construction
         assert!(!s.set_device_channel(&id, "beta"));
-        assert_eq!(s.update_gate(&id).as_deref(), Some("0.2.0"));
+        assert_eq!(s.update_gate(&id).unwrap().as_deref(), Some("0.2.0"));
         // and clearing a gate removes the ceiling
         s.set_rollout_version("canary", "");
-        assert_eq!(s.update_gate(&id), None);
+        assert_eq!(s.update_gate(&id).unwrap(), None);
     }
 }

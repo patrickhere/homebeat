@@ -27,7 +27,7 @@ pub fn compute_flags(data: &Value, now: f64) -> Vec<Flag> {
         // sqlite's smart strings, "verified"/"ok": anything else is a complaint
         if let Some(h) = health {
             let h = h.to_lowercase();
-            if !matches!(h.as_str(), "verified" | "ok" | "true" | "healthy" | "good") {
+            if !matches!(h.as_str(), "verified" | "passed" | "ok" | "true" | "healthy" | "good") {
                 out.push(Flag { level: "red", text: format!("{name} health: {h}") });
             }
         }
@@ -143,6 +143,7 @@ mod tests {
     fn disk_over_90_is_red_and_health_complaints_are_red() {
         let data = json!({"disks": [
             {"name": "Macintosh HD", "size_gb": 250.0, "free_gb": 12.0, "health": "verified"},
+            {"name": "SATA", "health": "PASSED"},
             {"name": "Backup", "size_gb": 100.0, "free_gb": 50.0, "health": "failing"},
         ]});
         let flags = compute_flags(&data, 0.0);
@@ -150,6 +151,7 @@ mod tests {
         assert_eq!(light_of(&flags), "red");
         assert!(texts.contains(&"Macintosh HD is 95% full"));
         assert!(texts.contains(&"Backup health: failing"));
+        assert_eq!(texts.len(), 2);
     }
 
     #[test]

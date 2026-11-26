@@ -137,12 +137,16 @@ fn publisher(a: &Value) -> Value {
 /// walked: installed software, 32-bit leftovers, and the current user's
 #[cfg(target_os = "windows")]
 fn platform() -> Value {
-    let script = r#"
+    let script = concat!(include_str!("windows_profiles.ps1"), r#"
 $apps = @()
-foreach ($root in @(
+$roots = @(
     'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+foreach ($person in $profiles) {
+    $roots += "Registry::HKEY_USERS\$($person.SID)\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
+}
+foreach ($root in $roots) {
     foreach ($a in Get-ItemProperty $root -ErrorAction SilentlyContinue) {
         if ($a.DisplayName) {
             $apps += [ordered]@{
@@ -155,7 +159,7 @@ foreach ($root in @(
 }
 $apps = $apps | Sort-Object name | Select-Object -First 4000
 if ($apps) { ConvertTo-Json -Compress -InputObject $apps } else { '[]' }
-"#;
+"#);
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script]).output();
     let data: Value = match out {

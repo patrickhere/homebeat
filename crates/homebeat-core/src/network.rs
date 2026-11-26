@@ -111,7 +111,13 @@ fn net_kind(name: &str) -> Option<&'static str> {
 #[cfg(target_os = "windows")]
 fn platform() -> Value {
     let script = r#"
-$a = Get-NetAdapter | Select-Object Name, InterfaceDescription, Status, MacAddress
+$ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue
+$a = @(Get-NetAdapter | ForEach-Object {
+    $index = $_.ifIndex
+    $kind = switch ([int]$_.InterfaceType) { 6 { 'ethernet' } 71 { 'wifi' } }
+    @{Name=$_.Name; Status=[string]$_.Status; Kind=$kind;
+      Addresses=@($ips | Where-Object InterfaceIndex -eq $index | ForEach-Object IPAddress)}
+})
 if ($a) { ConvertTo-Json -Compress -InputObject $a } else { '[]' }
 "#;
     let out = Command::new("powershell")
@@ -135,19 +141,11 @@ if ($a) { ConvertTo-Json -Compress -InputObject $a } else { '[]' }
             continue;
         }
         let status = e.get("Status").and_then(Value::as_str).unwrap_or_default();
-        let desc = e.get("InterfaceDescription").and_then(Value::as_str).unwrap_or_default();
-        let kind = if desc.contains("Wireless") || desc.contains("Wi-Fi") {
-            "wifi"
-        } else if desc.contains("Ethernet") {
-            "ethernet"
-        } else {
-            ""
-        };
         rows.push(json!({
             "name": name.chars().take(120).collect::<String>(),
-            "kind": if kind.is_empty() { Value::Null } else { Value::String(kind.into()) },
+            "kind": e.get("Kind"),
             "up": status == "Up",
-            "addresses": [],
+            "addresses": e.get("Addresses"),
         }));
     }
     if rows.is_empty() { Value::Null } else { Value::Array(rows) }

@@ -34,7 +34,7 @@ fn linux() -> Value {
 
 #[cfg(target_os = "linux")]
 fn apt_pending() -> Option<Vec<String>> {
-    let out = Command::new("apt").args(["list", "--upgradable"]).output().ok()?;
+    let out = Command::new("apt").env("LC_ALL", "C").args(["list", "--upgradable"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -72,9 +72,12 @@ fn dnf_pending() -> Option<Vec<String>> {
 #[cfg(target_os = "linux")]
 fn dnf_from(text: &str) -> Vec<String> {
     let mut names: Vec<String> = text.lines()
-        .filter(|l| l.chars().next().is_some_and(|c| !c.is_whitespace())
-             && !l.starts_with("Last metadata expiration"))
-        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let package = fields.next()?;
+            (package.contains('.') && fields.next().is_some() && fields.next().is_some())
+                .then_some(package)
+        })
         .map(|n| n.to_string())
         .take(200)
         .collect();
@@ -84,10 +87,18 @@ fn dnf_from(text: &str) -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 fn pacman_pending() -> Option<Vec<String>> {
-    let out = Command::new("pacman").args(["-Qu"]).output().ok()?;
-    if !out.status.success() && out.status.code() != Some(1) {
-        return None;
-    }
+    let out = match Command::new("checkupdates").output() {
+        Ok(out) if out.status.code() == Some(2) => return Some(Vec::new()),
+        Ok(out) if out.status.success() => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let out = Command::new("pacman").arg("-Qu").output().ok()?;
+            if !out.status.success() && out.status.code() != Some(1) {
+                return None;
+            }
+            out
+        }
+        _ => return None,
+    };
     let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout).lines()
         .filter_map(|l| l.split_whitespace().next())
         .map(|n| n.to_string())
@@ -114,9 +125,9 @@ fn dpkg_last_from(raw: &str) -> Value {
     let last = raw.lines().rev()
         .find(|l| l.contains(" status installed "))
         .and_then(|l| l.split_whitespace().next().and_then(|d|
-            l.split_whitespace().nth(1).map(|t| format!("{d}T{t}Z"))));
+            l.split_whitespace().nth(1).map(|t| format!("{d} {t}"))));
     match last {
-        Some(ts) => Value::String(ts.chars().take(40).collect()),
+        Some(ts) => crate::collect::linux_local_utc(&ts).map(Value::String).unwrap_or(Value::Null),
         None => Value::Null,
     }
 }
@@ -191,11 +202,14 @@ fn run_capped(cmd: &str, args: &[&str], secs: u64) -> String {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn() else { return String::new() };
+    let mut stdout = child.stdout.take().expect("collector stdout is piped");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).ok().map(|_| text)
+    });
     match child.wait_timeout(Duration::from_secs(secs)) {
         Ok(Some(status)) if status.success() => {
-            let mut out = String::new();
-            let _ = child.stdout.take().map(|mut s| s.read_to_string(&mut out));
-            out
+            reader.join().ok().flatten().unwrap_or_default()
         }
         _ => {
             let _ = child.kill();
@@ -321,7 +335,11 @@ mod tests {
         assert_eq!(v["last_installed"], Value::Null);
     }
 
-    #[cfg(target_os = "linux")]
+}
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
     #[test]
     fn apt_lines_yield_package_names() {
         let text = "Listing...\ncurl/stable 8.5.0 all [upgradable from: 8.4.0]\n\
@@ -329,21 +347,19 @@ mod tests {
         assert_eq!(apt_from(text), vec!["curl".to_string(), "git".to_string()]);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn dnf_lines_yield_packages_and_skip_prose() {
-        let text = "Last metadata expiration check: 1:00:00 ago\n\
+        let text = "Last metadata expiration check: 1:00:00 ago\nUpgrades\n\
                     curl.x86_64            8.5.0-1  updates\n\
                     Security update";
         assert_eq!(dnf_from(text), vec!["curl.x86_64".to_string()]);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_dpkg_log_dates_the_last_install() {
         let raw = "2026-11-24 10:00:00 status installed curl:amd64 8.4.0\n\
                    2026-11-25 12:00:00 configure git:amd64 1.2\n";
-        assert_eq!(dpkg_last_from(raw), "2026-11-24T10:00:00Z");
+        assert_eq!(dpkg_last_from(raw), crate::collect::linux_local_utc("2026-11-24 10:00:00").unwrap());
         assert_eq!(dpkg_last_from("nothing here"), Value::Null);
     }
 }

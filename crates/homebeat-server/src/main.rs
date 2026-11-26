@@ -68,12 +68,14 @@ fn main() {
         std::env::var("HOMEBEAT_OIDC_CLIENT_SECRET").ok().filter(|s| !s.is_empty()),
         std::env::var("HOMEBEAT_BASE_URL").ok().filter(|s| !s.is_empty()),
     );
-    // who may log in through the provider: emails or usernames, comma
-    // separated. empty leans on the provider's own restriction instead
     let allowed = std::env::var("HOMEBEAT_OIDC_ALLOWED").unwrap_or_default()
         .split(',').map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty()).collect::<Vec<_>>();
     let oidc = match oidc_env {
+        (Some(_), Some(_), Some(_), Some(_)) if allowed.is_empty() => {
+            eprintln!("single sign-on disabled: set HOMEBEAT_OIDC_ALLOWED to the admin email addresses");
+            None
+        }
         (Some(issuer), Some(client_id), Some(client_secret), Some(base)) => Some(auth::Oidc {
             issuer,
             client_id,
@@ -125,6 +127,7 @@ fn main() {
         .route("/notifications/{id}/delete", post(web::delete_notification))
         .route("/notifications/{id}/test", post(web::test_notification))
         .route("/api/enroll", post(api::enroll))
+        .route("/api/update-gate", post(api::update_gate))
         .route("/api/checkin", post(api::checkin))
         .with_state(app.clone());
     // the quiet watcher: a machine that vanishes is the one thing the

@@ -125,27 +125,56 @@ pub fn record_update(version: &str) {
 }
 
 /// put the verified binary where this one lives. unix renames over the
-/// running file and the caller exits so the service restarts into it;
-/// windows cannot replace a running exe, so the new one parks beside it
-/// and a one-shot boot task moves it into place.
+/// running file. windows queues the replacement for the next reboot.
 pub fn install(new_bytes: &[u8]) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("could not find my own path: {e}"))?;
+    use std::fs::OpenOptions;
+    use std::io::Write;
     #[cfg(unix)]
-    {
-        let staged = exe.with_file_name(format!("{}-new", exe.file_name()
-            .and_then(|n| n.to_str()).unwrap_or("homebeat")));
-        std::fs::write(&staged, new_bytes).map_err(|e| format!("could not stage the update: {e}"))?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
-        std::fs::rename(&staged, &exe).map_err(|e| format!("could not move the update into place: {e}"))?;
-        Ok(exe.to_string_lossy().to_string())
-    }
+    let staging_dir = exe.parent().ok_or("the running binary has no parent folder")?.to_owned();
     #[cfg(windows)]
-    {
-        let staged = exe.with_file_name("homebeat-new.exe");
-        std::fs::write(&staged, new_bytes).map_err(|e| format!("could not stage the update: {e}"))?;
-        Ok(staged.to_string_lossy().to_string())
+    let staging_dir = {
+        // session manager applies the verified file at boot. keep it in
+        // an admin-owned folder until then.
+        let program_files = std::env::var_os("ProgramFiles").ok_or("ProgramFiles is missing")?;
+        let dir = std::path::PathBuf::from(program_files).join("homebeat updates");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("could not open the update folder: {e}"))?;
+        dir
+    };
+    let nonce = getrandom::u64().map_err(|e| format!("could not name the update: {e}"))?;
+    let staged = staging_dir.join(format!(".homebeat-{nonce:016x}.tmp"));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&staged)
+        .map_err(|e| format!("could not stage the update: {e}"))?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(new_bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        return std::fs::rename(&staged, &exe);
+        #[cfg(windows)]
+        return replace_on_reboot(&staged, &exe);
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("could not install the update: {e}"));
     }
+    Ok(exe.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn replace_on_reboot(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING};
+    let from: Vec<_> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<_> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // both buffers are nul-terminated and live through the synchronous call.
+    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING) };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
 fn http_get(url: &str) -> Option<Vec<u8>> {

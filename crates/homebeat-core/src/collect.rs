@@ -35,10 +35,26 @@ pub struct Cache {
     backup: Option<(Instant, Value)>,
     hardware: Option<(Instant, Value)>,
     apps: Option<(Instant, Value)>,
+    apps_delivered: Option<Instant>,
     startup: Option<(Instant, Value)>,
     network: Option<(Instant, Value)>,
     pending_reboot: Option<(Instant, Value)>,
     printers: Option<(Instant, Value)>,
+}
+
+impl Cache {
+    pub fn acknowledge_checkin(&mut self) {
+        self.apps_delivered = self.apps.as_ref().map(|(at, _)| *at);
+    }
+
+    fn apps_snapshot(&mut self) -> Value {
+        if let Some((at, _)) = &self.apps {
+            if at.elapsed() < APPS_EVERY && self.apps_delivered == Some(*at) {
+                return Value::Null;
+            }
+        }
+        slot(&mut self.apps, APPS_EVERY, crate::apps::collect)
+    }
 }
 
 fn slot(slot: &mut Option<(Instant, Value)>, every: Duration, collect: impl FnOnce() -> Value) -> Value {
@@ -63,9 +79,13 @@ pub fn checkin_body() -> Value {
 pub fn checkin_body_with(cache: &mut Cache) -> Value {
     // pending reboot is an os field by plan, but its probes are not
     // free on every platform, so it runs on its own window
+    #[cfg(windows)]
+    let update_scan = cache.updates.as_ref()
+        .is_none_or(|(at, _)| at.elapsed() >= UPDATES_EVERY)
+        .then(|| std::thread::spawn(crate::updates::collect));
     let mut os = os();
     os["pending_reboot"] = slot(&mut cache.pending_reboot, PENDING_REBOOT_EVERY, pending_reboot);
-    json!({
+    let mut body = json!({
         "schema": 1,
         "collected_at": iso_now(),
         "agent_version": crate::VERSION,
@@ -77,14 +97,19 @@ pub fn checkin_body_with(cache: &mut Cache) -> Value {
         "disks": slot(&mut cache.disks, DISKS_EVERY, disks),
         "battery": slot(&mut cache.battery, BATTERY_EVERY, crate::battery::collect),
         "security": slot(&mut cache.security, SECURITY_EVERY, crate::security::collect),
-        "updates": slot(&mut cache.updates, UPDATES_EVERY, crate::updates::collect),
         "backup": slot(&mut cache.backup, BACKUP_EVERY, crate::backup::collect),
-        "apps": slot(&mut cache.apps, APPS_EVERY, crate::apps::collect),
+        "apps": cache.apps_snapshot(),
         "startup": slot(&mut cache.startup, STARTUP_EVERY, crate::startup::collect),
         "network": slot(&mut cache.network, NETWORK_EVERY, crate::network::collect),
         "printers": slot(&mut cache.printers, PRINTERS_EVERY, crate::printers::collect),
         "agent": agent_self(),
-    })
+    });
+    #[cfg(windows)]
+    if let Some(scan) = update_scan {
+        cache.updates = Some((Instant::now(), scan.join().unwrap_or(Value::Null)));
+    }
+    body["updates"] = slot(&mut cache.updates, UPDATES_EVERY, crate::updates::collect);
+    body
 }
 
 /// what the agent knows about itself: the running version, when this
@@ -362,11 +387,24 @@ fn pending_reboot() -> Value {
 /// dnf's exit code (1 = reboot wanted)
 #[cfg(target_os = "linux")]
 fn pending_reboot() -> Value {
-    if std::fs::read_to_string("/run/reboot-required").is_ok() {
+    if std::path::Path::new("/run/reboot-required").exists() {
         return Value::Bool(true);
     }
+    if std::path::Path::new("/etc/debian_version").exists() {
+        return Value::Bool(false);
+    }
+    if std::path::Path::new("/etc/arch-release").exists() {
+        let Ok(kernel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else { return Value::Null };
+        if std::path::Path::new("/usr/lib/modules").is_dir() {
+            return Value::Bool(!std::path::Path::new("/usr/lib/modules").join(kernel.trim()).is_dir());
+        }
+    }
     if let Ok(o) = Command::new("dnf").args(["needs-restarting", "-r"]).output() {
-        return Value::Bool(o.status.code() == Some(1));
+        return match o.status.code() {
+            Some(0) => Value::Bool(false),
+            Some(1) => Value::Bool(true),
+            _ => Value::Null,
+        };
     }
     Value::Null
 }
@@ -546,6 +584,14 @@ fn now_epoch() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_local_utc(stamp: &str) -> Option<String> {
+    let out = Command::new("date").args(["-d", stamp, "+%s"]).output().ok()?;
+    if !out.status.success() { return None; }
+    let epoch = std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()?;
+    Some(iso_from_epoch(epoch))
+}
+
 /// utc iso 8601 without a date crate: civil-from-days, howard hinnant's algorithm.
 fn iso_from_epoch(epoch: u64) -> String {
     let days = (epoch / 86400) as i64;
@@ -615,6 +661,19 @@ mod tests {
         assert_eq!(v2["n"], 1); // the cached value, no second collection
         let v3 = slot(&mut s, Duration::ZERO, || { calls += 1; json!({"n": calls}) });
         assert_eq!(v3["n"], 2); // window expired (or zero): recollect
+    }
+
+    #[test]
+    fn app_inventory_is_retried_until_the_server_accepts_it() {
+        let mut cache = Cache::default();
+        let snapshot = json!([{"name":"example"}]);
+        cache.apps = Some((Instant::now(), snapshot.clone()));
+        assert_eq!(cache.apps_snapshot(), snapshot);
+        assert_eq!(cache.apps_snapshot(), snapshot);
+        cache.acknowledge_checkin();
+        assert!(cache.apps_snapshot().is_null());
+        cache.apps = Some((Instant::now() + Duration::from_millis(1), snapshot.clone()));
+        assert_eq!(cache.apps_snapshot(), snapshot);
     }
 
     #[test]

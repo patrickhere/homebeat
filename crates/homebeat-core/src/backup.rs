@@ -21,9 +21,19 @@ pub fn collect() -> Value {
 /// so the newest name is the last backup's timestamp with no tool run
 #[cfg(target_os = "linux")]
 fn linux() -> Value {
-    for base in ["/timeshift/snapshots", "/run/timeshift/snapshots"] {
+    let mut bases = vec![std::path::PathBuf::from("/timeshift/snapshots"),
+                         "/timeshift-btrfs/snapshots".into(), "/run/timeshift/snapshots".into()];
+    if let Ok(entries) = std::fs::read_dir("/run/timeshift") {
+        for entry in entries.flatten() {
+            for kind in ["timeshift", "timeshift-btrfs"] {
+                bases.push(entry.path().join("backup").join(kind).join("snapshots"));
+            }
+        }
+    }
+    let mut newest = None;
+    for base in bases {
         let Ok(entries) = std::fs::read_dir(base) else { continue };
-        let mut newest: Option<String> = None;
+
         for e in entries.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()) {
             if let Some(iso) = timeshift_iso(&e) {
                 if newest.as_deref().map(|n| iso.as_str() > n).unwrap_or(true) {
@@ -31,25 +41,30 @@ fn linux() -> Value {
                 }
             }
         }
-        if let Some(last) = newest {
-            return json!({ "kind": "timeshift", "last": last });
+    }
+    if newest.is_none() && std::path::Path::new("/etc/timeshift/timeshift.json").is_file() {
+        let output = Command::new("timeout").args(["45", "timeshift", "--scripted", "--list"])
+            .env("LC_ALL", "C").output();
+        if let Ok(out) = output {
+            if out.status.success() {
+                newest = String::from_utf8_lossy(&out.stdout).split_whitespace().filter_map(timeshift_iso).max();
+            }
         }
     }
-    Value::Null
+    newest.map(|last| json!({ "kind": "timeshift", "last": crate::collect::linux_local_utc(&last) })).unwrap_or(Value::Null)
 }
 
-/// testable: "2026-11-20_04-00-01" -> "2026-11-20T04:00:01Z". anything
-/// else a folder might be named is not a snapshot
+/// timeshift uses local time in its snapshot names.
 #[cfg(target_os = "linux")]
 fn timeshift_iso(name: &str) -> Option<String> {
-    if name.len() != 19 || !name.starts_with("20") || !name.contains('_') {
+    if name.len() != 19 || !name.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 | 13 | 16 => b == b'-',
+        10 => b == b'_',
+        _ => b.is_ascii_digit(),
+    }) {
         return None;
     }
-    let (date, time) = name.split_once('_')?;
-    if date.len() != 10 || time.len() != 8 {
-        return None;
-    }
-    Some(format!("{date}T{}Z", time.replace('-', ":")))
+    Some(format!("{} {}", &name[..10], name[11..].replace('-', ":")))
 }
 
 /// testable: onedrive shows up in the documents path, file history in its
@@ -67,16 +82,23 @@ fn windows_from(folders_contain_onedrive: bool, file_history_exists: bool) -> Va
 
 #[cfg(target_os = "windows")]
 fn windows() -> Value {
-    // onedrive, when it takes over, redirects the documents folder into
-    // itself - the env var points there
-    let onedrive = std::env::var("OneDrive").unwrap_or_default();
-    let docs = std::env::var("USERPROFILE").map(|p| format!("{p}\\Documents")).unwrap_or_default();
-    let folders_contain_onedrive = !onedrive.is_empty() && docs.contains("OneDrive");
-    let config = std::env::var("LOCALAPPDATA")
-        .map(|a| format!("{a}\\Microsoft\\Windows\\FileHistory\\Configuration\\Config1.xml"))
-        .unwrap_or_default();
-    let file_history_exists = !config.is_empty() && std::path::Path::new(&config).exists();
-    windows_from(folders_contain_onedrive, file_history_exists)
+    let script = concat!(include_str!("windows_profiles.ps1"), r#"
+if (!$profiles.Count) { return }
+$oneDrive = $false
+$history = $false
+foreach ($person in $profiles) {
+    $folders = "Registry::HKEY_USERS\$($person.SID)\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+    $docs = (Get-ItemProperty -LiteralPath $folders -Name Personal -ErrorAction SilentlyContinue).Personal
+    if ($docs -match '(?i)(?:^|\\|%)OneDrive(?:\\|%| - )') { $oneDrive = $true }
+    $config = Join-Path $person.LocalPath 'AppData\Local\Microsoft\Windows\FileHistory\Configuration\Config1.xml'
+    if (Test-Path -LiteralPath $config -PathType Leaf) { $history = $true }
+}
+@{onedrive=$oneDrive; history=$history} | ConvertTo-Json -Compress
+"#);
+    let Ok(output) = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script]).output() else { return Value::Null };
+    let Ok(result) = serde_json::from_slice::<Value>(&output.stdout) else { return Value::Null };
+    windows_from(result["onedrive"] == true, result["history"] == true)
 }
 
 #[cfg(target_os = "macos")]
@@ -169,7 +191,7 @@ mod linux_tests {
     #[test]
     fn timeshift_folder_names_become_dates() {
         assert_eq!(timeshift_iso("2026-11-20_04-00-01").as_deref(),
-                   Some("2026-11-20T04:00:01Z"));
+                   Some("2026-11-20 04:00:01"));
         assert_eq!(timeshift_iso("ondemand"), None);
         assert_eq!(timeshift_iso("scripts"), None);
         // string compare orders the dates, so a newer snapshot wins
