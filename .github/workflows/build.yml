@@ -1,33 +1,61 @@
 name: build
 
+# linux and windows build on the self-hosted runner on heph (a locked-down
+# container, private repo only: it comes off before the repo goes public).
+# mac targets build and test locally while hosted minutes are out.
 on:
   push:
     branches: ["**"]
-  pull_request:
 
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
-    runs-on: ${{ matrix.os }}
+  linux:
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          target: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-musl
       # musl is the universal-linux target: one static binary for any distro
-      - name: musl tools
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo test --target ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo test --locked --target x86_64-unknown-linux-musl
+      - run: cargo build --locked --release --target x86_64-unknown-linux-musl
       - uses: actions/upload-artifact@v4
         with:
-          name: homebeat-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/homebeat*
+          name: homebeat-x86_64-unknown-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/homebeat*
+          retention-days: 7
+
+  windows:
+    runs-on: [self-hosted, linux, x64]
+    env:
+      XWIN_ACCEPT_LICENSE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: cargo-xwin
+        shell: bash
+        run: |
+          f=cargo-xwin-v0.24.2.x86_64-unknown-linux-musl.tar.gz
+          curl -fsSLO "https://github.com/rust-cross/cargo-xwin/releases/download/v0.24.2/$f"
+          curl -fsSL "https://github.com/rust-cross/cargo-xwin/releases/download/v0.24.2/$f.sha256" | awk -v f="$f" '{print $1"  "f}' | sha256sum -c -
+          tar -xzf "$f" -C "$HOME/.cargo/bin"
+      - run: cargo xwin build --locked --release --target x86_64-pc-windows-msvc
+      # the tests need a real windows box, so the executables go to the lab
+      - name: windows test executables
+        shell: bash
+        run: |
+          mkdir -p wintests
+          cargo xwin test --locked --target x86_64-pc-windows-msvc --workspace --no-run --message-format json \
+            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | xargs -I{} cp {} wintests/
+          ls wintests | grep -q . && ls wintests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebeat-x86_64-pc-windows-msvc
+          path: target/x86_64-pc-windows-msvc/release/homebeat*.exe
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-tests
+          path: wintests/
+          retention-days: 7
