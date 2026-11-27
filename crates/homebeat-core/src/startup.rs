@@ -11,6 +11,7 @@ pub fn collect() -> Value {
     platform()
 }
 
+#[cfg(target_os = "macos")]
 fn dir_names(path: &str) -> Vec<String> {
     match std::fs::read_dir(path) {
         Ok(entries) => entries.filter_map(|e| e.ok())

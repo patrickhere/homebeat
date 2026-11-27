@@ -1,6 +1,7 @@
 //! the sticker on the box: make, model, serial, cpu, ram. it never
 //! changes, so the cache holds the answer a full day.
 use serde_json::{json, Value};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
 
 pub fn collect() -> Value {
@@ -43,6 +44,7 @@ fn platform() -> Value {
 }
 
 /// "16 GB" -> 16.0, "8 GB" -> 8.0; anything unparseable is an honest null
+#[cfg(any(target_os = "macos", test))]
 fn parse_memory_gb(raw: &str) -> Option<f64> {
     let num: f64 = raw.split_whitespace().next()?.parse().ok()?;
     let lower = raw.to_lowercase();

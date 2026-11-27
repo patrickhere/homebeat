@@ -381,6 +381,7 @@ fn uptime_seconds() -> Option<u64> {
     raw.split_whitespace().next()?.split('.').next()?.parse().ok()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn last_boot() -> Value {
     uptime_seconds()
         .map(|u| iso_from_epoch(now_epoch().saturating_sub(u)))

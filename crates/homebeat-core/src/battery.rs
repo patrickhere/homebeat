@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
 
 /// on laptops, how healthy the battery is. macs read it from system_profiler,
