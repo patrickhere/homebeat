@@ -177,10 +177,7 @@ fn tokens_page(app: &App, fresh: Option<&str>) -> Response {
     };
     let mut rows = String::new();
     for t in app.store.list_enroll_tokens() {
-        let status = if t.revoked { "revoked".into() }
-            else if t.used_count >= t.budget { "spent".into() }
-            else if t.used_count == 0 { "active".into() }
-            else { format!("active ({}/{})", t.used_count, t.budget) };
+        let status = token_status(&t, now);
         let revoke = if t.revoked { String::new() } else { format!(
             r#"<form method="post" action="/tokens/{}/revoke"><button>revoke</button></form>"#, esc(&t.hash)) };
         rows.push_str(&format!(
@@ -768,6 +765,19 @@ pub async fn set_device_channel(State(app): State<App>, headers: HeaderMap,
     Redirect::to(&format!("/devices/{id}")).into_response()
 }
 
+/// what the tokens page says about one mint: whether it still enrolls,
+/// how much of its budget is used, and when it last let a machine in
+fn token_status(t: &store::EnrollToken, now: f64) -> String {
+    let state = if t.revoked { "revoked".to_string() }
+        else if t.used_count >= t.budget { "spent".to_string() }
+        else if t.used_count == 0 { "active".to_string() }
+        else { format!("active ({}/{})", t.used_count, t.budget) };
+    match t.used_at {
+        Some(at) => format!("{state}, last used {} ago", age(now - at)),
+        None => state,
+    }
+}
+
 fn age(secs: f64) -> String {
     let s = secs.max(0.0) as i64;
     if s < 60 { format!("{s}s") }
@@ -806,6 +816,17 @@ ul.cols li {{ break-inside: avoid; }}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_says_when_it_last_let_a_machine_in() {
+        let token = |used_count, used_at| store::EnrollToken {
+            hash: "h".into(), created: 0.0, revoked: false, note: String::new(),
+            used_at, used_count, budget: 5,
+        };
+        assert_eq!(token_status(&token(0, None), 7200.0), "active");
+        assert_eq!(token_status(&token(2, Some(0.0)), 7200.0), "active (2/5), last used 2h ago");
+        assert_eq!(token_status(&token(5, Some(3600.0)), 7200.0), "spent, last used 1h ago");
+    }
     use crate::ratelimit::RateLimits;
     use crate::store::Store;
     use axum::body::Body;
