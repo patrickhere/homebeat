@@ -3,14 +3,16 @@
 #
 #   curl -fsSL <repo>/install.sh | sudo sh
 #
-# downloads the latest release binary for this machine, puts it in
-# /usr/local/bin, and registers the os service. then mint an enroll token
-# on your homebeat server and run:
+# downloads the latest release binary for this machine and puts it in
+# /usr/local/bin. with a server and an enroll token it also enrolls the
+# machine and registers the os service, in that order:
 #
-#   sudo homebeat enroll https://your-server <token>
+#   curl -fsSL <repo>/install.sh | sudo HOMEBEAT_SERVER=https://your-server HOMEBEAT_TOKEN=<token> sh
+#
+# without them it prints the two commands to run next.
 #
 # overrides for testing: HOMEBEAT_RELEASE (a base url), HOMEBEAT_BIN_DIR,
-# HOMEBEAT_SKIP_SERVICE=1 (no root needed then).
+# HOMEBEAT_SKIP_SERVICE=1 (binary only, no root needed then).
 
 set -e
 
@@ -19,7 +21,7 @@ BIN_DIR="${HOMEBEAT_BIN_DIR:-/usr/local/bin}"
 SKIP_SERVICE="${HOMEBEAT_SKIP_SERVICE:-0}"
 
 if [ "$SKIP_SERVICE" != "1" ] && [ "$(id -u)" != 0 ]; then
-    echo "install needs root. run: curl -fsSL <repo>/install.sh | sudo sh" >&2
+    echo "install needs root. run it with sudo: curl -fsSL <repo>/install.sh | sudo sh" >&2
     exit 1
 fi
 
@@ -48,14 +50,18 @@ chmod 755 "$tmp"
 mkdir -p "$BIN_DIR"
 mv "$tmp" "$BIN_DIR/homebeat"
 
-if [ "$SKIP_SERVICE" != "1" ]; then
+echo "binary installed at $BIN_DIR/homebeat"
+
+# install refuses a machine that isn't enrolled, so enroll comes first
+if [ "$SKIP_SERVICE" != "1" ] && [ -n "${HOMEBEAT_SERVER:-}" ] && [ -n "${HOMEBEAT_TOKEN:-}" ]; then
+    "$BIN_DIR/homebeat" enroll "$HOMEBEAT_SERVER" "$HOMEBEAT_TOKEN"
     "$BIN_DIR/homebeat" install
 else
-    echo "binary installed at $BIN_DIR/homebeat (service install skipped)"
+    echo
+    echo "next: mint an enroll token on your homebeat server, then"
+    echo "  sudo homebeat enroll https://your-server-url <token>"
+    echo "  sudo homebeat install"
 fi
-
 echo
-echo "next: mint an enroll token on your homebeat server, then"
-echo "  sudo homebeat enroll https://your-server-url <token>"
-echo "and to remove everything later:"
+echo "to remove everything later:"
 echo "  sudo homebeat uninstall"

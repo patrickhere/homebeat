@@ -55,11 +55,14 @@ on the server (any box that can hold a port):
     HOMEBEAT_ADMIN_PASSWORD=pw ./target/debug/homebeat-server &
     curl -u :pw -X POST localhost:8787/tokens         # mint an enroll token
 
-on a family machine, one line and one command:
+on a family machine, one line:
 
-    curl -fsSL <this repo>/install.sh | sudo sh      # binary + os service
-    sudo homebeat enroll http://your-server <token>
+    curl -fsSL <this repo>/install.sh | sudo HOMEBEAT_SERVER=http://your-server HOMEBEAT_TOKEN=<token> sh
     sudo homebeat check                              # or just wait for the daemon
+
+that downloads the binary, enrolls the machine, then installs the os
+service. without the two variables it stops after the binary and prints the
+enroll and install commands.
 
 `./target/debug/homebeat status` prints the version, where the agent keeps
 its state, and whether its service is installed. updates arrive signed: the
