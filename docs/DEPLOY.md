@@ -52,12 +52,13 @@ proxy access and the one-time transition from 0.1.0.
    `sudo homebeat enroll https://beat.example.com <token>`
 3. the machines appear on the front page within their first check-in
 
-## existing windows tasks
+## windows tasks
 
-the updated installer allows the agent to start and keep running on
-battery and removes the task's runtime limit. the updated installed daemon
-also repairs an older task when it starts. if the old task is already
-stopped on battery, reconnect power and start the task once after updating.
+the scheduled task starts and keeps running on battery and has no runtime
+limit. the daemon sets both on its task each time it starts, so a task made
+by an older install gets them too. a task that already stopped on battery
+needs power and one manual start. the task's log is `daemon.log` in
+`C:\ProgramData\homebeat`.
 
 ## nixos
 
