@@ -234,6 +234,12 @@ pub fn settle_staged(dir: &Path, running: &str) {
         record_update(dir, running);
         let _ = std::fs::remove_file(dir.join("staged.json"));
     }
+    // the boot-time swap moves the staged file out and leaves its folder.
+    // remove_dir only removes an empty one, so a pending stage stays put
+    #[cfg(windows)]
+    if let Ok(folder) = staging_folder() {
+        let _ = std::fs::remove_dir(folder);
+    }
 }
 
 /// linux reports a replaced binary as "<path> (deleted)". the live file is
