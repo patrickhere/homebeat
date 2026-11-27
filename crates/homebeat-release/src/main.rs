@@ -147,3 +147,65 @@ fn hex(bytes: &[u8]) -> String {
     }
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use homebeat_core::update::{verify_manifest, Update};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("homebeat-release-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn key_file(dir: &std::path::Path, key: &SigningKey) -> String {
+        let path = dir.join("release.key");
+        std::fs::write(&path, format!("{}\n", hex(&key.to_bytes()))).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_key_file_gives_its_own_public_half() {
+        let dir = scratch("pubkey");
+        let secret = SigningKey::from_bytes(&[7; 32]);
+        let key = read_key(&key_file(&dir, &secret)).unwrap();
+        assert_eq!(hex(&key.verifying_key().to_bytes()), hex(&secret.verifying_key().to_bytes()));
+    }
+
+    #[test]
+    fn malformed_key_files_are_refused() {
+        let dir = scratch("badkey");
+        let path = dir.join("release.key");
+        for bad in ["abc".to_string(), "a".repeat(63), "g".repeat(64), "a".repeat(65)] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(read_key(&path.to_string_lossy()).is_err(), "accepted {bad:?}");
+        }
+        assert!(read_key(&dir.join("missing.key").to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn a_signed_manifest_verifies_under_its_key_and_no_other() {
+        let dir = scratch("sign");
+        for target in TARGETS {
+            std::fs::write(dir.join(artifact_name(target)), target.as_bytes()).unwrap();
+        }
+        let secret = SigningKey::from_bytes(&[7; 32]);
+        let base = "https://beat.example/api/releases/v9.9.9";
+        let args: Vec<String> = ["9.9.9", &dir.to_string_lossy(), "--key", &key_file(&dir, &secret), "--base", base]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(sign(&args), 0);
+        let text = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
+        match verify_manifest(&text, &secret.verifying_key(), "0.0.1") {
+            Ok(Update::Available { version, url, .. }) => {
+                assert_eq!(version, "9.9.9");
+                assert!(url.starts_with(&format!("{base}/")), "{url}");
+            }
+            Ok(_) => panic!("a newer signed version was not offered"),
+            Err(e) => panic!("refused its own signature: {e}"),
+        }
+        let other = SigningKey::from_bytes(&[8; 32]);
+        assert!(verify_manifest(&text, &other.verifying_key(), "0.0.1").is_err());
+    }
+}
