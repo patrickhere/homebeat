@@ -455,22 +455,22 @@ fn install() -> ExitCode {
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        let mut said = String::new();
+        let mut said = None;
         for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
-            match std::process::Command::new("launchctl")
+            said = match std::process::Command::new("launchctl")
                 .args(["bootstrap", "system", homebeat_core::service::PLIST_PATH]).output() {
-                Ok(o) if o.status.success() => {
-                    said.clear();
-                    break;
-                }
-                Ok(o) => said = String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                Err(e) => said = format!("launchctl would not run: {e}"),
+                Ok(o) if o.status.success() => None,
+                Ok(o) => Some(process_said(&o)),
+                Err(e) => Some(format!("launchctl would not run: {e}")),
+            };
+            if said.is_none() {
+                break;
             }
         }
-        if !said.is_empty() {
+        if let Some(said) = said {
             undo();
             let after = if reinstall { ". the agent loads at the next boot, or run sudo homebeat install again" } else { "" };
             return fail(format!("launchctl said no: {said}{after}"));
@@ -496,11 +496,12 @@ fn install() -> ExitCode {
         for args in [&["daemon-reload"][..], &["enable", "homebeat"]] {
             let said = match std::process::Command::new("systemctl").args(args).output() {
                 Ok(o) if o.status.success() => continue,
-                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Ok(o) => process_said(&o),
                 Err(e) => format!("could not run systemctl: {e}"),
             };
             undo();
-            return fail(format!("systemctl {} said no: {said}", args.join(" ")));
+            let after = if reinstall { ". the running agent was left as it was" } else { "" };
+            return fail(format!("systemctl {} said no: {said}{after}", args.join(" ")));
         }
         // restart, not start: a reinstall over a running agent would leave
         // the old process up, and the check below would pass on it. a
@@ -542,6 +543,15 @@ fn install() -> ExitCode {
         println!("the agent starts at boot as the homebeat task");
     }
     ExitCode::SUCCESS
+}
+
+/// what a failed command said: its stderr, else its stdout, else its exit
+#[cfg(unix)]
+fn process_said(out: &std::process::Output) -> String {
+    [&out.stderr, &out.stdout].into_iter()
+        .map(|b| String::from_utf8_lossy(b).trim().to_string())
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| out.status.to_string())
 }
 
 #[cfg(windows)]
@@ -734,6 +744,17 @@ fn pretty_duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_failure_still_says_something() {
+        let run = |script: &str| std::process::Command::new("sh").args(["-c", script]).output().unwrap();
+        assert_eq!(process_said(&run("echo nope >&2; exit 1")), "nope");
+        assert_eq!(process_said(&run("echo only stdout; exit 1")), "only stdout");
+        let silent = run("exit 5");
+        assert!(!silent.status.success());
+        assert!(process_said(&silent).contains('5'), "{}", process_said(&silent));
+    }
 
     #[cfg(windows)]
     #[test]
