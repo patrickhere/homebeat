@@ -128,11 +128,18 @@ fn agent_self() -> Value {
     });
     json!({
         "version": crate::VERSION,
-        "last_update": read("update.json").and_then(|u| u.get("at").cloned())
-            .unwrap_or(Value::Null),
+        "last_update": last_update(read("update.json"), crate::VERSION),
         "enrolled_at": read("config.json").and_then(|c| c.get("enrolled_at").cloned())
             .filter(|v| v.is_string()).unwrap_or(Value::Null),
     })
+}
+
+/// an update record for another version (a hand downgrade, a reinstall)
+/// says nothing about what runs now
+fn last_update(record: Option<Value>, running: &str) -> Value {
+    record.filter(|u| u.get("version").and_then(Value::as_str) == Some(running))
+        .and_then(|u| u.get("at").cloned())
+        .unwrap_or(Value::Null)
 }
 
 /// what enroll says about the machine before it has an id.
@@ -629,6 +636,15 @@ mod tests {
         assert_eq!(iso_from_epoch(1_795_579_506), "2026-11-25T04:05:06Z");
         // a leap day: 2024-02-29
         assert_eq!(iso_from_epoch(1_709_164_800), "2024-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn last_update_belongs_to_the_running_version() {
+        let record = json!({ "version": "0.2.2", "at": "2026-11-27T03:34:03Z" });
+        assert_eq!(last_update(Some(record.clone()), "0.2.2"), "2026-11-27T03:34:03Z");
+        // downgraded by hand to 0.2.1: the 0.2.2 record is not this binary's
+        assert_eq!(last_update(Some(record), "0.2.1"), Value::Null);
+        assert_eq!(last_update(None, "0.2.1"), Value::Null);
     }
 
     #[test]
