@@ -396,23 +396,30 @@ fn install() -> ExitCode {
             return fail(e);
         }
     }
-    let copied = if same { Ok(0) } else { std::fs::copy(&exe, bin) };
+    // unix copies beside the old binary and renames over it: a new file,
+    // never the old one rewritten. macos kills a signed binary changed in
+    // place, a running agent's binary can't be written (text file busy),
+    // and the new file takes its folder's selinux label. the mode is set
+    // here too: a download that lost its exec bit still installs runnable
+    #[cfg(unix)]
+    let copied = if same { Ok(()) } else {
+        use std::os::unix::fs::PermissionsExt;
+        let staged = format!("{bin}.new");
+        let result = std::fs::copy(&exe, &staged)
+            .and_then(|_| std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)))
+            .and_then(|_| std::fs::rename(&staged, bin));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        result
+    };
+    #[cfg(windows)]
+    let copied = if same { Ok(()) } else { std::fs::copy(&exe, bin).map(|_| ()) };
     if let Err(e) = copied {
-        // text file busy (unix) or a sharing violation (windows): the agent
-        // being replaced is running
-        let busy = e.raw_os_error() == Some(if cfg!(windows) { 32 } else { 26 });
+        // a sharing violation on windows: the agent being replaced is running
+        let busy = cfg!(windows) && e.raw_os_error() == Some(32);
         let hint = if busy { ". the installed agent is running: stop its service first, or use homebeat update" } else { "" };
         return fail(format!("copying {} to {bin} failed: {e}{hint}", exe.display()));
-    }
-    // fs::copy inherits the source's mode: a download that lost its exec
-    // bit would install a binary the os then refuses to run. the
-    // installed agent is always executable, whatever it was copied from
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)) {
-            return fail(format!("could not make {bin} executable: {e}"));
-        }
     }
     #[cfg(windows)]
     if let Err(e) = clear_readonly(bin) {
@@ -423,30 +430,50 @@ fn install() -> ExitCode {
     {
         let log = dir.join("daemon.log");
         let plist = homebeat_core::service::plist(&log.to_string_lossy());
-        if let Err(e) = std::fs::write(homebeat_core::service::PLIST_PATH, plist) {
-            // a failed install must not leave a binary that uninstall
-            // will then swear is not there
+        // a failed first install must not leave a binary that uninstall will
+        // then swear is not there. a failed reinstall keeps both files: the
+        // plist loads them at the next boot, and the machine keeps its agent
+        let reinstall = std::path::Path::new(homebeat_core::service::PLIST_PATH).exists();
+        let undo = || if !reinstall {
+            let _ = std::fs::remove_file(homebeat_core::service::PLIST_PATH);
             let _ = std::fs::remove_file(bin);
+        };
+        if let Err(e) = std::fs::write(homebeat_core::service::PLIST_PATH, plist) {
+            undo();
             return fail(format!("could not write the launchd plist: {e}"));
         }
-        // a reinstall over a loaded agent: bootstrap refuses a loaded
-        // service, and the old process would keep the old binary
-        let _ = std::process::Command::new("launchctl")
-            .args(["bootout", &format!("system/{}", homebeat_core::service::LABEL)]).output();
-        let out = std::process::Command::new("launchctl")
-            .args(["bootstrap", "system", homebeat_core::service::PLIST_PATH]).output();
-        match out {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let _ = std::fs::remove_file(homebeat_core::service::PLIST_PATH);
-                let _ = std::fs::remove_file(bin);
-                return fail(format!("launchctl said no: {}",
-                    String::from_utf8_lossy(&o.stderr)));
+        // bootstrap refuses a loaded service, and the old process would keep
+        // the old binary. bootout returns before launchd is done with it, so
+        // wait until the label is gone, then give bootstrap a few tries
+        let target = format!("system/{}", homebeat_core::service::LABEL);
+        let _ = std::process::Command::new("launchctl").args(["bootout", &target]).output();
+        let loaded = || std::process::Command::new("launchctl").args(["print", &target]).output()
+            .is_ok_and(|o| o.status.success());
+        for _ in 0..20 {
+            if !loaded() {
+                break;
             }
-            Err(e) => {
-                let _ = std::fs::remove_file(bin);
-                return fail(format!("launchctl would not run: {e}"));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let mut said = String::new();
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
+            match std::process::Command::new("launchctl")
+                .args(["bootstrap", "system", homebeat_core::service::PLIST_PATH]).output() {
+                Ok(o) if o.status.success() => {
+                    said.clear();
+                    break;
+                }
+                Ok(o) => said = String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Err(e) => said = format!("launchctl would not run: {e}"),
+            }
+        }
+        if !said.is_empty() {
+            undo();
+            let after = if reinstall { ". the agent loads at the next boot, or run sudo homebeat install again" } else { "" };
+            return fail(format!("launchctl said no: {said}{after}"));
         }
         println!("installed");
         println!("the agent runs at boot as {}", homebeat_core::service::LABEL);
@@ -455,36 +482,25 @@ fn install() -> ExitCode {
     #[cfg(target_os = "linux")]
     {
         let unit = homebeat_core::service::unit();
-        if let Err(e) = std::fs::write(homebeat_core::service::UNIT_PATH, unit) {
-            // a failed install must not leave a binary that uninstall
-            // will then swear is not there
+        // the same rule as on mac: undo a failed first install, keep the
+        // files of a failed reinstall so the machine keeps its agent
+        let reinstall = std::path::Path::new(homebeat_core::service::UNIT_PATH).exists();
+        let undo = || if !reinstall {
+            let _ = std::fs::remove_file(homebeat_core::service::UNIT_PATH);
             let _ = std::fs::remove_file(bin);
+        };
+        if let Err(e) = std::fs::write(homebeat_core::service::UNIT_PATH, unit) {
+            undo();
             return fail(format!("could not write the systemd unit: {e}"));
         }
-        let out = std::process::Command::new("systemctl")
-            .args(["daemon-reload"]).output();
-        match out {
-            Ok(o) if o.status.success() => {}
-            _ => {
-                let _ = std::fs::remove_file(homebeat_core::service::UNIT_PATH);
-                let _ = std::fs::remove_file(bin);
-                return fail("systemctl daemon-reload said no".into());
-            }
-        }
-        let out = std::process::Command::new("systemctl")
-            .args(["enable", "homebeat"]).output();
-        match out {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let _ = std::fs::remove_file(homebeat_core::service::UNIT_PATH);
-                let _ = std::fs::remove_file(bin);
-                return fail(format!("systemctl said no: {}",
-                    String::from_utf8_lossy(&o.stderr)));
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(bin);
-                return fail(format!("systemctl would not run: {e}"));
-            }
+        for args in [&["daemon-reload"][..], &["enable", "homebeat"]] {
+            let said = match std::process::Command::new("systemctl").args(args).output() {
+                Ok(o) if o.status.success() => continue,
+                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Err(e) => format!("could not run systemctl: {e}"),
+            };
+            undo();
+            return fail(format!("systemctl {} said no: {said}", args.join(" ")));
         }
         // restart, not start: a reinstall over a running agent would leave
         // the old process up, and the check below would pass on it. a

@@ -59,7 +59,11 @@ echo "binary installed at $BIN_DIR/homebeat"
 if [ "$SKIP_SERVICE" != "1" ] && "$BIN_DIR/homebeat" status | grep -q '^enrolled as'; then
     # a rerun is an upgrade: enrolling again would make this a new device
     # and leave the old one looking offline
-    echo "already enrolled, keeping this machine's identity"
+    if [ -n "${HOMEBEAT_SERVER:-}${HOMEBEAT_TOKEN:-}" ]; then
+        echo "already enrolled, keeping this machine's identity. HOMEBEAT_SERVER and HOMEBEAT_TOKEN went unused, and the token is not spent"
+    else
+        echo "already enrolled, keeping this machine's identity"
+    fi
     "$BIN_DIR/homebeat" install
 elif [ "$SKIP_SERVICE" != "1" ] && [ -n "${HOMEBEAT_SERVER:-}" ] && [ -n "${HOMEBEAT_TOKEN:-}" ]; then
     # enroll's "next: sudo homebeat install" hint is the very next line here
