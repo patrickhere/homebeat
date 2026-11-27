@@ -45,16 +45,19 @@ if ! curl -fsSL "$RELEASE/homebeat-$target" -o "$tmp"; then
     echo "could not download $RELEASE/homebeat-$target" >&2
     exit 1
 fi
-chmod 755 "$tmp"
 
+# a copy, not a mv: a new file takes the label of its folder, while a mv
+# out of /tmp keeps the temp label and selinux then refuses to run it
 mkdir -p "$BIN_DIR"
-mv "$tmp" "$BIN_DIR/homebeat"
+install -m 755 "$tmp" "$BIN_DIR/homebeat"
 
 echo "binary installed at $BIN_DIR/homebeat"
 
 # install refuses a machine that isn't enrolled, so enroll comes first
 if [ "$SKIP_SERVICE" != "1" ] && [ -n "${HOMEBEAT_SERVER:-}" ] && [ -n "${HOMEBEAT_TOKEN:-}" ]; then
-    "$BIN_DIR/homebeat" enroll "$HOMEBEAT_SERVER" "$HOMEBEAT_TOKEN"
+    # enroll's "next: sudo homebeat install" hint is the very next line here
+    enrolled=$("$BIN_DIR/homebeat" enroll "$HOMEBEAT_SERVER" "$HOMEBEAT_TOKEN")
+    printf '%s\n' "$enrolled" | sed -e '/^next: /d' -e '/^$/d'
     "$BIN_DIR/homebeat" install
 else
     echo
