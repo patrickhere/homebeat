@@ -18,13 +18,34 @@ pub const NO_RELEASE_KEY: &str = "this build has no release key pinned, so it ca
 /// release builds pass HOMEBEAT_UPDATE_PUBKEY=<hex>; without it the binary
 /// is honest about not self-updating rather than pretending.
 pub fn pinned_pubkey() -> Option<VerifyingKey> {
-    let hex = option_env!("HOMEBEAT_UPDATE_PUBKEY")?;
+    let hex = option_env!("HOMEBEAT_UPDATE_PUBKEY").filter(|k| !k.is_empty())?;
     let bytes = hex_to_bytes(hex)?;
     let arr: [u8; 32] = match bytes.try_into() {
         Ok(a) => a,
         Err(_) => return None,
     };
     VerifyingKey::from_bytes(&arr).ok()
+}
+
+// a typo in the baked key fails the build instead of shipping agents that
+// say they have no release key. empty means unset (dev builds).
+const _: () = if let Some(key) = option_env!("HOMEBEAT_UPDATE_PUBKEY") {
+    assert!(key.is_empty() || is_hex64(key), "HOMEBEAT_UPDATE_PUBKEY must be 64 hex characters");
+};
+
+const fn is_hex64(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 64 {
+        if !b[i].is_ascii_hexdigit() {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// the targets every release carries, and the one place their artifact
@@ -415,6 +436,15 @@ mod tests {
         assert!(!is_newer("0.2", "0.2.0"));
         assert!(!is_newer("0.2.0", "0.2"));
         assert!(is_newer("0.2", "0.2.1"));
+    }
+
+    // runs with the release key in local release builds: 64 hex characters
+    // that are not a real ed25519 key would otherwise ship silently
+    #[test]
+    fn a_baked_release_key_is_a_real_key() {
+        if option_env!("HOMEBEAT_UPDATE_PUBKEY").is_some_and(|k| !k.is_empty()) {
+            assert!(pinned_pubkey().is_some());
+        }
     }
 
     #[test]
