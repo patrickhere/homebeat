@@ -197,15 +197,19 @@ mod tests {
             .iter().map(|s| s.to_string()).collect();
         assert_eq!(sign(&args), 0);
         let text = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
-        match verify_manifest(&text, &secret.verifying_key(), "0.0.1") {
-            Ok(Update::Available { version, url, .. }) => {
-                assert_eq!(version, "9.9.9");
-                assert!(url.starts_with(&format!("{base}/")), "{url}");
-            }
-            Ok(_) => panic!("a newer signed version was not offered"),
+        // checked as an agent already on 9.9.9, so the signature is verified
+        // without needing an artifact for the host running the tests
+        match verify_manifest(&text, &secret.verifying_key(), "9.9.9") {
+            Ok(Update::None { latest }) => assert_eq!(latest, "9.9.9"),
+            Ok(_) => panic!("the same version was offered as an update"),
             Err(e) => panic!("refused its own signature: {e}"),
         }
+        let manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let urls: Vec<&str> = manifest["artifacts"].as_array().unwrap().iter()
+            .map(|a| a["url"].as_str().unwrap()).collect();
+        assert_eq!(urls.len(), TARGETS.len());
+        assert!(urls.iter().all(|u| u.starts_with(&format!("{base}/"))), "{urls:?}");
         let other = SigningKey::from_bytes(&[8; 32]);
-        assert!(verify_manifest(&text, &other.verifying_key(), "0.0.1").is_err());
+        assert!(verify_manifest(&text, &other.verifying_key(), "9.9.9").is_err());
     }
 }
