@@ -150,7 +150,7 @@ fn tokens_page(app: &App, fresh: Option<&str>, _error: &str) -> Response {
         .unwrap_or_default();
     let now = api::now_epoch();
     // the staged rollout gates: which version each channel may take.
-    // empty means "no ceiling", the default before any release ships
+    // empty means no ceiling
     let (stable, canary) = app.store.rollout_versions();
     let set_field = |name: &str, v: &Option<String>| format!(
         r#"<form method="post" action="/rollout"><input type="hidden" name="channel" value="{name}">
@@ -749,7 +749,9 @@ pub async fn set_rollout_version(State(app): State<App>, headers: HeaderMap, bod
         return r;
     }
     let raw = String::from_utf8_lossy(&body).to_string();
-    app.store.set_rollout_version(&form_value(&raw, "channel"), &form_value(&raw, "version"));
+    if !app.store.set_rollout_version(&form_value(&raw, "channel"), &form_value(&raw, "version")) {
+        return (StatusCode::BAD_REQUEST, "unknown channel: use stable or canary").into_response();
+    }
     Redirect::to("/tokens").into_response()
 }
 

@@ -132,11 +132,12 @@ impl Store {
         db.query_row("SELECT v FROM meta WHERE k = ?1", [key], |r| r.get(0)).ok()
     }
 
-    fn set_meta(&self, db: &Connection, key: &str, value: Option<f64>) {
-        let _ = match value {
-            Some(v) => db.execute("INSERT INTO meta(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", rusqlite::params![key, v.to_string()]),
-            None => db.execute("INSERT INTO meta(k, v) VALUES(?1, NULL) ON CONFLICT(k) DO UPDATE SET v = NULL", rusqlite::params![key]),
-        };
+    /// set or clear (None) one setting
+    fn set_meta(&self, db: &Connection, key: &str, value: Option<&str>) {
+        if let Err(e) = db.execute("INSERT INTO meta(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                                   rusqlite::params![key, value]) {
+            eprintln!("could not save setting {key}: {e}");
+        }
     }
 
     /// the admin's own daily cap, or the built-in default. zero locks new
@@ -156,7 +157,7 @@ impl Store {
 
     pub fn set_new_devices_cap(&self, cap: i64) {
         let db = self.db.lock().unwrap();
-        self.set_meta(&db, "new_devices_per_day", Some(cap.clamp(0, 1000) as f64));
+        self.set_meta(&db, "new_devices_per_day", Some(&cap.clamp(0, 1000).to_string()));
     }
 
     pub fn enroll_token_ok(&self, token: &str) -> bool {
@@ -226,7 +227,7 @@ impl Store {
     /// count from now and any pause is cleared
     pub fn resume_new_devices(&self, now: f64) {
         let db = self.db.lock().unwrap();
-        self.set_meta(&db, "new_devices_resumed_at", Some(now));
+        self.set_meta(&db, "new_devices_resumed_at", Some(&now.to_string()));
         self.set_meta(&db, "new_devices_paused_at", None);
     }
 
@@ -268,7 +269,7 @@ impl Store {
         let count: i64 = db.query_row("SELECT COUNT(*) FROM devices WHERE first_seen > ?1", [since], |r| r.get(0))
             .unwrap_or(0);
         if count >= self.new_devices_cap(&db) {
-            self.set_meta(&db, "new_devices_paused_at", Some(now));
+            self.set_meta(&db, "new_devices_paused_at", Some(&now.to_string()));
             return Err(());
         }
         let device_id = random_hex(8);
@@ -479,8 +480,8 @@ impl Store {
         let _ = db.execute("UPDATE devices SET person_id = NULL WHERE id = ?1", [device_id]);
     }
 
-    /// staged rollout: this device's channel. anything unrecognized reads
-    /// as stable, the cautious answer
+    /// staged rollout: this device's channel, canary or stable. anything
+    /// else is refused
     pub fn set_device_channel(&self, device_id: &str, channel: &str) -> bool {
         let channel = channel.trim().to_lowercase();
         if channel != "canary" && channel != "stable" {
@@ -492,21 +493,9 @@ impl Store {
             .map(|n| n > 0).unwrap_or(false)
     }
 
-    /// text meta, for rollout versions and other non-numeric settings
-    fn set_meta_text(&self, key: &str, value: Option<String>) {
-        let db = self.db.lock().unwrap();
-        let _ = match value {
-            Some(v) => db.execute("INSERT INTO meta(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                                  rusqlite::params![key, v]),
-            None => db.execute("INSERT INTO meta(k, v) VALUES(?1, NULL) ON CONFLICT(k) DO UPDATE SET v = NULL",
-                               rusqlite::params![key]),
-        };
-    }
-
     /// the version this device's channel is currently allowed to run:
     /// the canary gate when the device is a canary, else the stable one.
-    /// no gate set means the channel has no ceiling - the cautious
-    /// default while only one release exists
+    /// no gate set means the channel has no ceiling
     pub fn update_gate(&self, device_id: &str) -> rusqlite::Result<Option<String>> {
         let db = self.db.lock().unwrap();
         db.query_row(
@@ -523,14 +512,18 @@ impl Store {
          self.meta(&db, "rollout_canary_version").filter(|v| !v.is_empty()))
     }
 
-    /// set or clear one gate: "stable" or "canary" decides which
-    pub fn set_rollout_version(&self, channel: &str, version: &str) {
+    /// set or clear one gate: "stable" or "canary" decides which, anything
+    /// else is refused
+    pub fn set_rollout_version(&self, channel: &str, version: &str) -> bool {
         let key = match channel.trim().to_lowercase().as_str() {
             "canary" => "rollout_canary_version",
-            _ => "rollout_stable_version",
+            "stable" => "rollout_stable_version",
+            _ => return false,
         };
         let v = version.trim();
-        self.set_meta_text(key, if v.is_empty() { None } else { Some(v.to_string()) });
+        let db = self.db.lock().unwrap();
+        self.set_meta(&db, key, Some(v).filter(|v| !v.is_empty()));
+        true
     }
 
     /// where state-change pings go. one row per target, so a family can
@@ -858,7 +851,7 @@ mod tests {
     fn a_canary_runs_ahead_of_the_stable_crowd() {
         let s = store();
         let (id, _) = s.register_agent_device(0.0, "h", "linux", "Debian", "0.1").unwrap();
-        // no gates set: no ceiling, the default while one release exists
+        // no gates set: no ceiling
         assert_eq!(s.update_gate(&id).unwrap(), None);
         s.set_rollout_version("stable", "0.1.0");
         s.set_rollout_version("canary", "0.2.0");
@@ -868,8 +861,13 @@ mod tests {
         // unknown channel names never stick: cautious by construction
         assert!(!s.set_device_channel(&id, "beta"));
         assert_eq!(s.update_gate(&id).unwrap().as_deref(), Some("0.2.0"));
+        // an unknown channel's gate is refused, not written to stable
+        assert!(!s.set_rollout_version("beta", "9.9.9"));
+        assert!(s.set_device_channel(&id, "stable"));
+        assert_eq!(s.update_gate(&id).unwrap().as_deref(), Some("0.1.0"));
+        assert!(s.set_device_channel(&id, "canary"));
         // and clearing a gate removes the ceiling
-        s.set_rollout_version("canary", "");
+        assert!(s.set_rollout_version("canary", ""));
         assert_eq!(s.update_gate(&id).unwrap(), None);
     }
 }
