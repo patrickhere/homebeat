@@ -106,7 +106,12 @@ pub fn checkin_body_with(cache: &mut Cache) -> Value {
     });
     #[cfg(windows)]
     if let Some(scan) = update_scan {
-        cache.updates = Some((Instant::now(), scan.join().unwrap_or(Value::Null)));
+        // a scan that ran out of time (a cold boot is slow) is retried at
+        // the next check-in instead of kept for a day
+        let v = scan.join().unwrap_or(Value::Null);
+        cache.updates = (!v.is_null()).then(|| (Instant::now(), v.clone()));
+        body["updates"] = v;
+        return body;
     }
     body["updates"] = slot(&mut cache.updates, UPDATES_EVERY, crate::updates::collect);
     body

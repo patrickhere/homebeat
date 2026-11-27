@@ -90,14 +90,16 @@ fn pacman_pending() -> Option<Vec<String>> {
     let out = match Command::new("checkupdates").output() {
         Ok(out) if out.status.code() == Some(2) => return Some(Vec::new()),
         Ok(out) if out.status.success() => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        // missing, or broken: pacman-contrib doesn't pull in fakeroot, and
+        // without it checkupdates exits 1. pacman's own view may be a sync
+        // behind, which beats no answer
+        _ => {
             let out = Command::new("pacman").arg("-Qu").output().ok()?;
             if !out.status.success() && out.status.code() != Some(1) {
                 return None;
             }
             out
         }
-        _ => return None,
     };
     let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout).lines()
         .filter_map(|l| l.split_whitespace().next())

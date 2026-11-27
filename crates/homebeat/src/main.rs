@@ -158,8 +158,11 @@ fn daemon() -> ExitCode {
         .map(|v| v.clamp(2, 86400));
     let mut interval = pinned.unwrap_or(900);
     let mut cache = homebeat_core::collect::Cache::default();
-    // check after the first successful check-in, then once a day.
-    let mut last_update_check: Option<std::time::Instant> = None;
+    homebeat_core::update::settle_staged(&dir, homebeat_core::VERSION);
+    // check after the first successful check-in, then once a day by the wall
+    // clock, so a laptop that sleeps still checks daily. a failed check
+    // tries again in an hour.
+    let mut next_update_check = 0u64;
     eprintln!("homebeat daemon: checking in to {}", config.server_url);
     loop {
         let body = homebeat_core::collect::checkin_body_with(&mut cache);
@@ -176,13 +179,16 @@ fn daemon() -> ExitCode {
             }
             Err(e) => eprintln!("check-in failed: {e}"),
         }
-        let due = last_update_check.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(24 * 3600));
+        let due = unix_now() >= next_update_check;
         if let Some(gate) = reply.ok().filter(|_| due).and_then(|out| homebeat_core::client::gate_from(&out).ok()) {
-            last_update_check = Some(std::time::Instant::now());
+            next_update_check = unix_now() + UPDATE_EVERY;
             let url = env::var("HOMEBEAT_MANIFEST_URL")
                 .unwrap_or_else(|_| homebeat_core::update::manifest_url(&config.server_url));
             match homebeat_core::update::check(&url, homebeat_core::VERSION) {
-                Err(e) => eprintln!("update check failed: {e}"),
+                Err(e) => {
+                    eprintln!("update check failed: {e}. trying again in an hour");
+                    next_update_check = unix_now() + UPDATE_RETRY;
+                }
                 Ok(homebeat_core::update::Update::None { .. }) => {}
                 Ok(homebeat_core::update::Update::Available { version, url: artifact, sha256 }) => {
                     // the channel's ceiling decides before anything downloads:
@@ -194,7 +200,11 @@ fn daemon() -> ExitCode {
                         }
                         _ => false,
                     };
-                    if !held {
+                    let staged = homebeat_core::update::staged_version(&dir).as_deref() == Some(version.as_str());
+                    if staged {
+                        eprintln!("update {version} is already staged for the next reboot");
+                    }
+                    if !held && !staged {
                         let installed = homebeat_core::update::download(&artifact, &sha256)
                             .and_then(|bytes| homebeat_core::update::install(&bytes));
                         match installed {
@@ -202,14 +212,21 @@ fn daemon() -> ExitCode {
                                 #[cfg(unix)]
                                 {
                                     use std::os::unix::process::CommandExt;
-                                    homebeat_core::update::record_update(&version);
+                                    homebeat_core::update::record_update(&dir, &version);
+                                    eprintln!("installed {version}, restarting into it");
                                     let err = std::process::Command::new(path).arg("daemon").exec();
                                     eprintln!("could not restart into {version}: {err}");
                                 }
                                 #[cfg(windows)]
-                                eprintln!("update {version} is staged for the next reboot of {path}");
+                                {
+                                    homebeat_core::update::record_staged(&dir, &version);
+                                    eprintln!("update {version} is staged for the next reboot of {path}");
+                                }
                             }
-                            Err(e) => eprintln!("update to {version} failed: {e}"),
+                            Err(e) => {
+                                eprintln!("update to {version} failed: {e}. trying again in an hour");
+                                next_update_check = unix_now() + UPDATE_RETRY;
+                            }
                         }
                     }
                 }
@@ -231,6 +248,9 @@ fn daemon() -> ExitCode {
         }
     }
 }
+
+const UPDATE_EVERY: u64 = 24 * 3600;
+const UPDATE_RETRY: u64 = 3600;
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -298,11 +318,18 @@ fn update() -> ExitCode {
                 Ok(path) => {
                     #[cfg(unix)]
                     {
-                        homebeat_core::update::record_update(&version);
+                        if let Ok(dir) = homebeat_core::state_dir() {
+                            homebeat_core::update::record_update(&dir, &version);
+                        }
                         println!("installed {version} at {path}. restart the agent to run it");
                     }
                     #[cfg(windows)]
-                    println!("update {version} will replace {path} at the next reboot");
+                    {
+                        if let Ok(dir) = homebeat_core::state_dir() {
+                            homebeat_core::update::record_staged(&dir, &version);
+                        }
+                        println!("update {version} will replace {path} at the next reboot");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(format!("update to {version} failed: {e}")),
@@ -515,6 +542,19 @@ fn uninstall() -> ExitCode {
             homebeat_core::service::TASK_NAME]).output();
         let _ = std::process::Command::new("schtasks").args(["/Delete", "/F", "/TN",
             homebeat_core::service::TASK_NAME]).output();
+        // a staged update would put homebeat.exe back at the next boot.
+        // with its file gone, the queued swap has nothing to move
+        if let Ok(folder) = homebeat_core::update::staging_folder() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                if entry.path().extension().is_some_and(|e| e == "tmp") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+            let _ = std::fs::remove_dir(&folder);
+        }
+        if let Ok(dir) = homebeat_core::state_dir() {
+            let _ = std::fs::remove_file(dir.join("staged.json"));
+        }
         println!("task stopped and removed");
     }
     let _ = std::fs::remove_file(homebeat_core::service::BIN);

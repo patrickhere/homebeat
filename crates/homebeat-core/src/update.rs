@@ -2,6 +2,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use ed25519_dalek::ed25519::signature::Verifier;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
 /// signed self-updates. the manifest travels with each release, signature
 /// gated rather than secret: anyone can host or read it, and only the
@@ -129,18 +130,64 @@ pub fn download(url: &str, want_sha256: &str) -> Result<Vec<u8>, String> {
 
 /// remember what now runs here, so the agent self-report can answer
 /// "when did this machine last take an update"
-pub fn record_update(version: &str) {
-    let Ok(dir) = crate::state_dir() else { return };
+pub fn record_update(dir: &Path, version: &str) {
     let _ = std::fs::write(dir.join("update.json"), serde_json::json!({
         "version": version,
         "at": crate::collect::iso_now(),
     }).to_string());
 }
 
+/// windows swaps the binary in at the next boot, so the daemon notes what
+/// it staged. the same version is not staged again, and the first start on
+/// that version records the update.
+pub fn record_staged(dir: &Path, version: &str) {
+    let _ = std::fs::write(dir.join("staged.json"), serde_json::json!({
+        "version": version,
+        "at": unix_now(),
+    }).to_string());
+}
+
+/// a stage that never applied (a failed swap at boot) expires after a week,
+/// so the machine stages it again instead of skipping it forever
+const STAGE_KEEPS: u64 = 7 * 24 * 3600;
+
+pub fn staged_version(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("staged.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let at = v.get("at").and_then(Value::as_u64)?;
+    if unix_now().saturating_sub(at) >= STAGE_KEEPS {
+        return None;
+    }
+    v.get("version").and_then(Value::as_str).map(str::to_string)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// run at daemon start. a stage that matches the running version took
+/// effect, so it becomes the last update.
+pub fn settle_staged(dir: &Path, running: &str) {
+    if staged_version(dir).as_deref() == Some(running) {
+        record_update(dir, running);
+        let _ = std::fs::remove_file(dir.join("staged.json"));
+    }
+}
+
+/// linux reports a replaced binary as "<path> (deleted)". the live file is
+/// at the plain path, and writing to the reported one leaves a stray copy.
+fn live_path(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(live) => PathBuf::from(live),
+        None => exe,
+    }
+}
+
 /// put the verified binary where this one lives. unix renames over the
 /// running file. windows queues the replacement for the next reboot.
 pub fn install(new_bytes: &[u8]) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("could not find my own path: {e}"))?;
+    let exe = live_path(std::env::current_exe().map_err(|e| format!("could not find my own path: {e}"))?);
     use std::fs::OpenOptions;
     use std::io::Write;
     #[cfg(unix)]
@@ -149,8 +196,7 @@ pub fn install(new_bytes: &[u8]) -> Result<String, String> {
     let staging_dir = {
         // session manager applies the verified file at boot. keep it in
         // an admin-owned folder until then.
-        let program_files = std::env::var_os("ProgramFiles").ok_or("ProgramFiles is missing")?;
-        let dir = std::path::PathBuf::from(program_files).join("homebeat updates");
+        let dir = staging_folder()?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("could not open the update folder: {e}"))?;
         dir
     };
@@ -177,6 +223,12 @@ pub fn install(new_bytes: &[u8]) -> Result<String, String> {
         return Err(format!("could not install the update: {e}"));
     }
     Ok(exe.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+pub fn staging_folder() -> Result<PathBuf, String> {
+    let program_files = std::env::var_os("ProgramFiles").ok_or("ProgramFiles is missing")?;
+    Ok(PathBuf::from(program_files).join("homebeat updates"))
 }
 
 #[cfg(windows)]
@@ -220,7 +272,7 @@ fn hex_str(bytes: &[u8]) -> String {
 
 fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
@@ -243,7 +295,7 @@ mod tests {
         let peer = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             let mut request = [0; 4096];
-            conn.read(&mut request).unwrap();
+            let _ = conn.read(&mut request).unwrap();
             conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nx").unwrap();
             hold.recv_timeout(std::time::Duration::from_secs(6)).ok();
         });
@@ -328,5 +380,48 @@ mod tests {
         // sha256 of "abc", the classic test vector
         assert_eq!(sha256_str(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn a_replaced_binary_installs_at_its_live_path() {
+        assert_eq!(live_path("/usr/local/bin/homebeat (deleted)".into()),
+                   PathBuf::from("/usr/local/bin/homebeat"));
+        assert_eq!(live_path("/usr/local/bin/homebeat".into()),
+                   PathBuf::from("/usr/local/bin/homebeat"));
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("homebeat-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_stage_becomes_the_last_update_once_that_version_runs() {
+        let dir = scratch_dir("stage");
+        record_staged(&dir, "0.2.1");
+        assert_eq!(staged_version(&dir).as_deref(), Some("0.2.1"));
+
+        // still the old binary: the stage waits for the reboot
+        settle_staged(&dir, "0.2.0");
+        assert!(!dir.join("update.json").exists());
+        assert_eq!(staged_version(&dir).as_deref(), Some("0.2.1"));
+
+        settle_staged(&dir, "0.2.1");
+        let record: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("update.json")).unwrap()).unwrap();
+        assert_eq!(record["version"], "0.2.1");
+        assert!(record["at"].is_string());
+        assert_eq!(staged_version(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stage_that_never_applied_expires_after_a_week() {
+        let dir = scratch_dir("stale");
+        let week_ago = unix_now() - STAGE_KEEPS;
+        std::fs::write(dir.join("staged.json"), json!({ "version": "0.2.1", "at": week_ago }).to_string()).unwrap();
+        assert_eq!(staged_version(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
