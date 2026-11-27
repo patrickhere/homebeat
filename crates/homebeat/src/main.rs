@@ -370,7 +370,11 @@ fn install() -> ExitCode {
         }
     }
     if let Err(e) = std::fs::copy(&exe, bin) {
-        return fail(format!("copying {} to {bin} failed: {e}", exe.display()));
+        // text file busy (unix) or a sharing violation (windows): the agent
+        // being replaced is running
+        let busy = e.raw_os_error() == Some(if cfg!(windows) { 32 } else { 26 });
+        let hint = if busy { ". the installed agent is running: stop its service first, or use homebeat update" } else { "" };
+        return fail(format!("copying {} to {bin} failed: {e}{hint}", exe.display()));
     }
     // fs::copy inherits the source's mode: a download that lost its exec
     // bit would install a binary the os then refuses to run. the
@@ -385,11 +389,7 @@ fn install() -> ExitCode {
 
     #[cfg(target_os = "macos")]
     {
-        let state = homebeat_core::state_dir().unwrap_or_default();
-        let log = state.join("daemon.log");
-        if let Some(parent) = log.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let log = dir.join("daemon.log");
         let plist = homebeat_core::service::plist(&log.to_string_lossy());
         if let Err(e) = std::fs::write(homebeat_core::service::PLIST_PATH, plist) {
             // a failed install must not leave a binary that uninstall
