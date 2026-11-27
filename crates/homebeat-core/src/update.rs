@@ -27,6 +27,23 @@ pub fn pinned_pubkey() -> Option<VerifyingKey> {
     VerifyingKey::from_bytes(&arr).ok()
 }
 
+/// the targets every release carries, and the one place their artifact
+/// names come from: the signer, the server's feed and the agent all use it
+pub const TARGETS: [&str; 4] = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+];
+
+pub fn artifact_name(target: &str) -> String {
+    if target.contains("windows") {
+        format!("homebeat-{target}.exe")
+    } else {
+        format!("homebeat-{target}")
+    }
+}
+
 /// this binary's target triple, the way releases name their artifacts
 pub fn target_triple() -> &'static str {
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

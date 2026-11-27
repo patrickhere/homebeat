@@ -2,6 +2,7 @@ use ed25519_dalek::ed25519::signature::Signer;
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use homebeat_core::update::{artifact_name, TARGETS};
 use std::path::PathBuf;
 
 const USAGE: &str = "\
@@ -43,14 +44,6 @@ fn main() {
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
-
-/// the 4 targets ci builds, in the shape the manifest expects
-const TARGETS: [&str; 4] = [
-    "x86_64-unknown-linux-musl",
-    "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
-    "x86_64-pc-windows-msvc",
-];
 
 fn keygen(out: &str) -> i32 {
     if PathBuf::from(out).exists() {
@@ -133,15 +126,6 @@ fn read_key(key_file: &str) -> Result<SigningKey, String> {
         return Err(format!("{key_file} is not a 64-character hex key"));
     }
     Ok(SigningKey::from_bytes(&hex_to_arr::<32>(key_hex)))
-}
-
-/// the artifact naming ci uses, kept in one place both sides agree on
-fn artifact_name(target: &str) -> String {
-    if target.contains("windows") {
-        format!("homebeat-{target}.exe")
-    } else {
-        format!("homebeat-{target}")
-    }
 }
 
 fn hex(bytes: &[u8]) -> String {
