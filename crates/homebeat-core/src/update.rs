@@ -143,20 +143,29 @@ pub fn download(url: &str, want_sha256: &str) -> Result<Vec<u8>, String> {
 /// remember what now runs here, so the agent self-report can answer
 /// "when did this machine last take an update"
 pub fn record_update(dir: &Path, version: &str) {
-    let _ = std::fs::write(dir.join("update.json"), serde_json::json!({
+    write_state(dir, "update.json", serde_json::json!({
         "version": version,
         "at": crate::collect::iso_now(),
-    }).to_string());
+    }));
 }
 
 /// windows swaps the binary in at the next boot, so the daemon notes what
 /// it staged. the same version is not staged again, and the first start on
 /// that version records the update.
 pub fn record_staged(dir: &Path, version: &str) {
-    let _ = std::fs::write(dir.join("staged.json"), serde_json::json!({
+    write_state(dir, "staged.json", serde_json::json!({
         "version": version,
         "at": unix_now(),
-    }).to_string());
+    }));
+}
+
+/// a lost staged.json means staging the same update again every day, so a
+/// failed write is said out loud
+fn write_state(dir: &Path, name: &str, value: Value) {
+    let path = dir.join(name);
+    if let Err(e) = std::fs::write(&path, value.to_string()) {
+        eprintln!("could not write {}: {e}", path.display());
+    }
 }
 
 /// a stage that never applied (a failed swap at boot) expires after a week,
