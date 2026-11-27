@@ -120,7 +120,8 @@ pub fn check(manifest_url: &str, current: &str) -> Result<Update, String> {
     let Some(key) = pinned_pubkey() else {
         return Err(NO_RELEASE_KEY.into());
     };
-    let body = http_get(manifest_url, 30, 1024 * 1024)?;
+    let body = http_get(manifest_url, 30, 1024 * 1024)
+        .map_err(|e| format!("could not read the update feed at {manifest_url}: {e}"))?;
     let text = String::from_utf8_lossy(&body).to_string();
     match verify_manifest(&text, &key, current)? {
         Update::Available { version, url, sha256 } => {
@@ -306,7 +307,10 @@ fn http_get(url: &str, seconds: u64, limit: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(seconds))).build());
-    let mut resp = agent.get(url).call().map_err(|e| format!("release request failed: {e}"))?;
+    let mut resp = agent.get(url).call().map_err(|e| match e {
+        ureq::Error::StatusCode(404) => "the server has no file there (404)".to_string(),
+        e => format!("release request failed: {e}"),
+    })?;
     let mut bytes = Vec::new();
     resp.body_mut().as_reader().take(limit + 1).read_to_end(&mut bytes)
         .map_err(|e| format!("could not read release data: {e}"))?;
