@@ -605,7 +605,7 @@ pub(crate) fn linux_local_utc(stamp: &str) -> Option<String> {
 }
 
 /// utc iso 8601 without a date crate: civil-from-days, howard hinnant's algorithm.
-fn iso_from_epoch(epoch: u64) -> String {
+pub(crate) fn iso_from_epoch(epoch: u64) -> String {
     let days = (epoch / 86400) as i64;
     let secs = epoch % 86400;
     let z = days + 719_468;

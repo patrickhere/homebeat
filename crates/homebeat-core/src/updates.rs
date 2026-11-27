@@ -24,10 +24,10 @@ fn linux() -> Value {
         return json!({ "pending": pending, "last_installed": dpkg_last() });
     }
     if let Some(pending) = dnf_pending() {
-        return json!({ "pending": pending, "last_installed": Value::Null });
+        return json!({ "pending": pending, "last_installed": rpm_last() });
     }
     if let Some(pending) = pacman_pending() {
-        return json!({ "pending": pending, "last_installed": Value::Null });
+        return json!({ "pending": pending, "last_installed": pacman_last() });
     }
     Value::Null
 }
@@ -111,7 +111,7 @@ fn pacman_pending() -> Option<Vec<String>> {
 }
 
 /// dpkg's own log answers "when did the last update land" on the debian
-/// family; fedora and arch have no such plain file, so they stay null
+/// family
 #[cfg(target_os = "linux")]
 fn dpkg_last() -> Value {
     match std::fs::read_to_string("/var/log/dpkg.log") {
@@ -132,6 +132,44 @@ fn dpkg_last_from(raw: &str) -> Value {
         Some(ts) => crate::collect::linux_local_utc(&ts).map(Value::String).unwrap_or(Value::Null),
         None => Value::Null,
     }
+}
+
+/// pacman logs every transaction, e.g.
+/// "[2026-11-24T10:00:00+0100] [ALPM] upgraded curl (8.4.0-1 -> 8.5.0-1)"
+#[cfg(target_os = "linux")]
+fn pacman_last() -> Value {
+    match std::fs::read_to_string("/var/log/pacman.log") {
+        Ok(raw) => pacman_last_from(&raw),
+        Err(_) => Value::Null,
+    }
+}
+
+/// testable: the newest upgraded or installed line, its bracketed stamp
+#[cfg(target_os = "linux")]
+fn pacman_last_from(raw: &str) -> Value {
+    raw.lines().rev()
+        .find(|l| l.contains("[ALPM] upgraded ") || l.contains("[ALPM] installed "))
+        .and_then(|l| l.strip_prefix('[')?.split(']').next())
+        .and_then(crate::collect::linux_local_utc)
+        .map(Value::String)
+        .unwrap_or(Value::Null)
+}
+
+/// rpm keeps each package's install time in epoch seconds, so the newest
+/// one is the last update on fedora
+#[cfg(target_os = "linux")]
+fn rpm_last() -> Value {
+    match Command::new("rpm").args(["-qa", "--qf", "%{INSTALLTIME}\n"]).output() {
+        Ok(out) if out.status.success() => rpm_last_from(&String::from_utf8_lossy(&out.stdout)),
+        _ => Value::Null,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rpm_last_from(text: &str) -> Value {
+    text.lines().filter_map(|l| l.trim().parse::<u64>().ok()).max()
+        .map(|epoch| Value::String(crate::collect::iso_from_epoch(epoch)))
+        .unwrap_or(Value::Null)
 }
 
 #[cfg(target_os = "windows")]
@@ -363,5 +401,20 @@ mod linux_tests {
                    2026-11-25 12:00:00 configure git:amd64 1.2\n";
         assert_eq!(dpkg_last_from(raw), crate::collect::linux_local_utc("2026-11-24 10:00:00").unwrap());
         assert_eq!(dpkg_last_from("nothing here"), Value::Null);
+    }
+
+    #[test]
+    fn the_pacman_log_dates_the_last_upgrade() {
+        let raw = "[2026-11-20T08:00:00+0000] [ALPM] installed git (2.47.0-1)\n\
+                   [2026-11-24T10:00:00+0100] [ALPM] upgraded curl (8.4.0-1 -> 8.5.0-1)\n\
+                   [2026-11-24T10:00:05+0100] [ALPM] running '30-systemd-update.hook'...\n";
+        assert_eq!(pacman_last_from(raw), "2026-11-24T09:00:00Z");
+        assert_eq!(pacman_last_from("[2026-11-24T10:00:00+0100] [PACMAN] synchronizing"), Value::Null);
+    }
+
+    #[test]
+    fn the_newest_rpm_install_time_wins() {
+        assert_eq!(rpm_last_from("1795579506\n1700000000\n(none)\n"), "2026-11-25T04:05:06Z");
+        assert_eq!(rpm_last_from(""), Value::Null);
     }
 }
