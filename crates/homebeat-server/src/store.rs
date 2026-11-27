@@ -184,13 +184,13 @@ impl Store {
 
     /// raw token shown once; only its hash is kept. `budget` is the
     /// admin's own machine count for this mint, at least one
-    pub fn mint_enroll_token(&self, now: f64, note: &str, budget: i64) -> String {
+    pub fn mint_enroll_token(&self, now: f64, note: &str, budget: i64) -> rusqlite::Result<String> {
         let token = random_hex(32);
         let db = self.db.lock().unwrap();
         let note: String = note.chars().take(200).collect();
-        let _ = db.execute("INSERT INTO enroll_tokens(hash, created, note, budget) VALUES(?1, ?2, ?3, ?4)",
-                           rusqlite::params![hash(&token), now, note, budget.clamp(1, 1000)]);
-        token
+        db.execute("INSERT INTO enroll_tokens(hash, created, note, budget) VALUES(?1, ?2, ?3, ?4)",
+                   rusqlite::params![hash(&token), now, note, budget.clamp(1, 1000)])?;
+        Ok(token)
     }
 
     /// a successful enroll spends one unit of its token's budget, in one
@@ -313,9 +313,11 @@ impl Store {
         let os_name: String = [name, version].into_iter().flatten()
             .map(|s| s.to_string()).collect::<Vec<_>>().join(" ");
         let agent_version = v.pointer("/agent_version").and_then(|x| x.as_str()).unwrap_or("");
-        let _ = db.execute(
+        if let Err(e) = db.execute(
             "INSERT INTO checkins(device_id, ts, data, flags) VALUES(?1, ?2, ?3, ?4)",
-            rusqlite::params![device_id, now, data, flags]);
+            rusqlite::params![device_id, now, data, flags]) {
+            eprintln!("checkin insert failed: {e}");
+        }
         if let Err(e) = db.execute(
             "UPDATE devices SET hostname = ?1, platform = ?2, os_name = ?3, agent_version = ?4, \
              flags = ?5, last_checkin = ?6, last_seen = ?7, last_light = ?8, quiet_alerted = 0 \
@@ -638,7 +640,7 @@ mod tests {
     #[test]
     fn enroll_tokens_hash_at_rest() {
         let s = store();
-        let raw = s.mint_enroll_token(100.0, "test", TOKEN_BUDGET);
+        let raw = s.mint_enroll_token(100.0, "test", TOKEN_BUDGET).unwrap();
         assert!(s.enroll_token_ok(&raw));
         assert!(!s.enroll_token_ok("nope"));
         let hash_of = hash(&raw);
@@ -649,7 +651,7 @@ mod tests {
     #[test]
     fn an_enroll_token_carries_a_budget() {
         let s = store();
-        let raw = s.mint_enroll_token(100.0, "for the family", TOKEN_BUDGET);
+        let raw = s.mint_enroll_token(100.0, "for the family", TOKEN_BUDGET).unwrap();
         // five machines on one mint, each spend atomic
         for i in 0..TOKEN_BUDGET {
             assert!(s.enroll_token_ok(&raw));
@@ -665,12 +667,12 @@ mod tests {
                    ("for the family", TOKEN_BUDGET, TOKEN_BUDGET));
         assert_eq!(tokens[0].used_at, Some(101.0 + TOKEN_BUDGET as f64 - 1.0));
         // the admin's own number at mint time: a two-machine token
-        let two = s.mint_enroll_token(150.0, "the laptop pair", 2);
+        let two = s.mint_enroll_token(150.0, "the laptop pair", 2).unwrap();
         assert!(s.use_enroll_token(&two, 151.0));
         assert!(s.use_enroll_token(&two, 152.0));
         assert!(!s.enroll_token_ok(&two));
         // a refused enroll never spends: a fresh mint stays fresh
-        let fresh = s.mint_enroll_token(300.0, "", TOKEN_BUDGET);
+        let fresh = s.mint_enroll_token(300.0, "", TOKEN_BUDGET).unwrap();
         assert!(!s.enroll_token_ok("wrong"));
         assert!(s.enroll_token_ok(&fresh));
         assert_eq!(s.list_enroll_tokens()[0].used_count, 0);

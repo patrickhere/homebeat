@@ -112,12 +112,12 @@ pub async fn tokens(State(app): State<App>, headers: HeaderMap) -> Response {
     if let Some(r) = require_admin(&app, &headers) {
         return r;
     }
-    tokens_page(&app, None, "")
+    tokens_page(&app, None)
 }
 
 /// POST /tokens - mint; the raw token is shown exactly once. a browser
-/// gets the page; anything asking for json (a script, the round-2 lab run)
-/// gets the token alone. the optional `machines` field is the admin's own
+/// gets the page; anything asking for json (a script) gets the token
+/// alone. the optional `machines` field is the admin's own
 /// budget for this mint - a bare post keeps the built-in default
 pub async fn mint_token(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     if let Some(r) = require_admin(&app, &headers) {
@@ -125,14 +125,17 @@ pub async fn mint_token(State(app): State<App>, headers: HeaderMap, body: Bytes)
     }
     let raw_body = String::from_utf8_lossy(&body).to_string();
     let budget = form_value(&raw_body, "machines").parse::<i64>().unwrap_or(store::TOKEN_BUDGET);
-    let raw = app.store.mint_enroll_token(api::now_epoch(), "", budget);
+    let raw = match app.store.mint_enroll_token(api::now_epoch(), "", budget) {
+        Ok(raw) => raw,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the token: {e}")).into_response(),
+    };
     let wants_json = headers.get(axum::http::header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"));
     if wants_json {
         return (StatusCode::OK, Json(json!({ "token": raw }))).into_response();
     }
-    tokens_page(&app, Some(&raw), "")
+    tokens_page(&app, Some(&raw))
 }
 
 /// POST /tokens/{hash}/revoke
@@ -144,7 +147,7 @@ pub async fn revoke_token(State(app): State<App>, headers: HeaderMap, Path(hash)
     Redirect::to("/tokens").into_response()
 }
 
-fn tokens_page(app: &App, fresh: Option<&str>, _error: &str) -> Response {
+fn tokens_page(app: &App, fresh: Option<&str>) -> Response {
     let fresh_html = fresh.map(|t| format!(
         r#"<p class="fresh">new token (shown once, copy it now):<br><code>{}</code></p>"#, esc(t)))
         .unwrap_or_default();

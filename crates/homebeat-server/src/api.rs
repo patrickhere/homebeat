@@ -160,7 +160,8 @@ pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
         "ok": true,
         "checkin_interval": interval.clamp(store::CHECKIN_MIN, store::CHECKIN_MAX),
         // the staged rollout gate: the newest version this machine's
-        // channel may run. absent means no ceiling
+        // channel may run. null means no ceiling, and agents treat a missing
+        // field as no gate at all
         "update_gate": gate,
     }))).into_response()
 }
@@ -234,7 +235,7 @@ mod tests {
             &[("x-enroll-token", "wrong")], r#"{"hostname":"h"}"#)).await.unwrap();
         assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
         // minted token accepted
-        let token = app.store.mint_enroll_token(0.0, "test", store::TOKEN_BUDGET);
+        let token = app.store.mint_enroll_token(0.0, "test", store::TOKEN_BUDGET).unwrap();
         let ok = router.clone().oneshot(req("POST", "/api/enroll",
             &[("x-enroll-token", &token)], r#"{"hostname":"mom-laptop","platform":"mac","os":"macOS 15","agent_version":"0.1"}"#)).await.unwrap();
         assert_eq!(ok.status(), StatusCode::CREATED);
