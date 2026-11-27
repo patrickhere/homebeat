@@ -232,9 +232,8 @@ fn require_admin(app: &App, headers: &HeaderMap) -> Option<Response> {
         }
     }
     if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        // present but not a valid basic login: refuse. (the old version
-        // let any non-basic scheme straight through - "Bearer x" was
-        // admin. not again.)
+        // present but not a valid basic login: refuse. any other scheme
+        // ("Bearer x") is a refusal too, never a pass
         let ok = auth.strip_prefix("Basic ")
             .and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded).ok())
             .and_then(|decoded| String::from_utf8(decoded).ok())

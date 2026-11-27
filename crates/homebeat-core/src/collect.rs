@@ -641,14 +641,11 @@ mod tests {
             else { "windows" });
         // collected_at parses back as a date-looking string
         assert!(body["collected_at"].as_str().unwrap().ends_with('Z'));
-        // the collectors that exist on this platform send real shapes:
-        // account and battery on mac and linux, the mac extras on mac.
-        // windows reports only os for now, so the rest are explicit nulls.
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
-            assert!(body["account"].is_object());
-            assert!(body["account"]["is_admin"].is_boolean());
-            assert!(body["battery"].get("present").is_some());
-        }
+        // account and battery come from every platform, the mac extras
+        // from mac
+        assert!(body["account"].is_object());
+        assert!(body["account"]["is_admin"].is_boolean());
+        assert!(body["battery"].get("present").is_some());
         if cfg!(target_os = "macos") {
             assert_eq!(body["security"]["av_name"], "xprotect");
             assert!(body["updates"]["pending"].is_array());
@@ -707,7 +704,7 @@ mod linux_mount_tests {
 
     #[test]
     fn pseudo_mounts_and_subvolumes_sort_themselves_out() {
-        // round-2 shapes: debian's devtmpfs /dev and tmpfs /tmp (excluded
+        // real shapes: debian's devtmpfs /dev and tmpfs /tmp (excluded
         // by filesystem type), fedora's btrfs where /, /home and /var are
         // subvolumes of one device (the first mount wins: /)
         let mounts = "/dev/sda2 / btrfs rw,subvol=root 0 0\n\

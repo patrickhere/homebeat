@@ -160,8 +160,8 @@ pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
         "ok": true,
         "checkin_interval": interval.clamp(store::CHECKIN_MIN, store::CHECKIN_MAX),
         // the staged rollout gate: the newest version this machine's
-        // channel may run. null means no ceiling, and agents treat a missing
-        // field as no gate at all
+        // channel may run. null means no ceiling; without the field an
+        // agent turns its updates off
         "update_gate": gate,
     }))).into_response()
 }

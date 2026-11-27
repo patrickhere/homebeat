@@ -172,7 +172,7 @@ mod windows_tests {
                  tester console 2 Active 1:00 11/25/2026 8:00 AM\n";
         assert_eq!(quser_user(q), Some("tester".into()));
         // quser marks the calling session with ">": same person, not a
-        // different name (caught by the lab in round 3)
+        // different name
         let current = "USERNAME SESSIONNAME ID STATE IDLE TIME LOGON TIME\n\
                        >tester console 2 Active 1:00 11/25/2026 8:00 AM\n";
         assert_eq!(quser_user(current), Some("tester".into()));
@@ -187,7 +187,7 @@ mod linux_tests {
 
     #[test]
     fn a_seat_session_is_the_console_user() {
-        // real shape from the round-2 boxes: tester auto-logged-in on seat0
+        // a real shape: tester auto-logged-in on seat0
         let list = "2 1000 tester seat0 tty2\n1 42 gdm seat0 -\n";
         assert_eq!(seat_user(list), Some("tester".into()));
     }

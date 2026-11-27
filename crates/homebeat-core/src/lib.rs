@@ -1,6 +1,5 @@
-//! homebeat-core: the parts the binary and future tools share.
-//! version + state dir for now; collectors, the sqlite store and the
-//! server client land here as the build proceeds.
+//! homebeat-core: what the agent, the server and the signer share. the
+//! collectors, the server client, state files and signed updates.
 
 pub mod account;
 pub mod apps;
