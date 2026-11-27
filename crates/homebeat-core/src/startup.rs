@@ -53,6 +53,12 @@ fn platform() -> Value {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
         _ => return Value::Null,
     };
+    from_unit_files(&out)
+}
+
+/// testable: `systemctl list-unit-files` lines -> service names
+#[cfg(any(target_os = "linux", test))]
+fn from_unit_files(out: &str) -> Value {
     let mut items = Vec::new();
     for line in out.lines() {
         let Some(name) = line.split_whitespace().next() else { continue };
@@ -150,14 +156,15 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn enabled_services_strip_the_suffix() {
-        // exercise the suffix logic directly on a unit-files-shaped line
-        // when the bench has no systemd (containers) the collector answers
-        // null, which the daemon check covers
-        let line = "sshd.service                                enabled  enabled";
-        let name = line.split_whitespace().next().unwrap().strip_suffix(".service").unwrap();
-        assert_eq!(name, "sshd");
+        let out = "sshd.service                                enabled  enabled\n\
+                   cups.socket                                 enabled  enabled\n\
+                   NetworkManager.service                      enabled  enabled\n";
+        let v = from_unit_files(out);
+        let names: Vec<&str> = v.as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["sshd", "NetworkManager"]);
+        assert_eq!(v[0]["location"], "service");
+        assert_eq!(from_unit_files(""), Value::Null);
     }
 }

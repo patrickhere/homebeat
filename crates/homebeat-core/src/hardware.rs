@@ -150,19 +150,16 @@ mod tests {
         assert_eq!(parse_memory_gb("who knows"), None);
     }
 
-    /// the shape system_profiler prints on this bench: exercised for real
-    /// by the mac test below, kept here as a fixture for any platform
+    /// the real system_profiler call on a mac
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_mac_block_names_the_hardware_fields() {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
         let hw = collect();
         assert!(hw.is_object(), "hardware came back {hw}");
         assert_eq!(hw["manufacturer"], "Apple");
-        // this bench is an m-series mac: chip_type carries the cpu name
-        assert!(hw["cpu"].as_str().unwrap_or("").contains("Apple")
-             || hw["cpu"].as_str().unwrap_or("").len() > 3);
+        // apple silicon names the chip, intel macs the processor
+        let cpu = hw["cpu"].as_str().unwrap_or("");
+        assert!(cpu.contains("Apple") || cpu.contains("Intel"), "cpu came back {cpu:?}");
         assert!(hw["memory_gb"].as_f64().unwrap_or(0.0) > 0.0);
         assert!(hw["serial"].is_string() || hw["serial"].is_null());
     }

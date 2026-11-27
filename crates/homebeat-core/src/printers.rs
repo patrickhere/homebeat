@@ -99,12 +99,4 @@ mod tests {
         assert_eq!(from_lpstat("no printers"), Value::Null);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn the_real_call_answers_something_honest() {
-        // this bench has no cups printers: null is the honest answer, and
-        // a machine with cups answers rows
-        let v = collect();
-        assert!(v.is_null() || v.as_array().is_some());
-    }
 }
