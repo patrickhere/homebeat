@@ -120,3 +120,26 @@ mod tests {
         assert!(u.contains("After=network-online.target"));
     }
 }
+
+/// the scheduled task runs as SYSTEM with no console, so the daemon's
+/// stderr goes to daemon.log in the state dir, like launchd's log on mac.
+/// past 1 MiB the log moves to daemon.log.old at the next start.
+#[cfg(windows)]
+pub fn log_to_file(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
+    let log = dir.join("daemon.log");
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > 1024 * 1024) {
+        let _ = std::fs::rename(&log, dir.join("daemon.log.old"));
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&log)
+        .map_err(|e| format!("could not open {}: {e}", log.display()))?;
+    // the handle stays open for the life of the process; std's stderr
+    // looks the handle up on every write
+    let handle = file.into_raw_handle();
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, handle as _) } == 0 {
+        return Err(format!("could not send the log to {}: {}", log.display(),
+                           std::io::Error::last_os_error()));
+    }
+    Ok(())
+}

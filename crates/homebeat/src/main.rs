@@ -138,6 +138,14 @@ fn daemon() -> ExitCode {
         Ok(dir) => dir,
         Err(e) => return fail(e),
     };
+    #[cfg(windows)]
+    let installed = std::env::current_exe().ok().is_some_and(|p| p == std::path::Path::new(homebeat_core::service::BIN));
+    #[cfg(windows)]
+    if installed {
+        if let Err(e) = homebeat_core::service::log_to_file(&dir) {
+            eprintln!("{e}");
+        }
+    }
     let config = match homebeat_core::identity::Config::load(&dir) {
         Ok(c) => c,
         Err(e) => return fail(e),
@@ -148,7 +156,7 @@ fn daemon() -> ExitCode {
         Err(e) => return fail(format!("could not read this machine's identity: {e}")),
     };
     #[cfg(windows)]
-    if std::env::current_exe().ok().is_some_and(|p| p == std::path::Path::new(homebeat_core::service::BIN)) {
+    if installed {
         if let Err(e) = set_task_power_settings(homebeat_core::service::TASK_NAME) {
             eprintln!("{e}");
         }
