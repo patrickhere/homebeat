@@ -120,8 +120,8 @@ fn sign(args: &[String]) -> i32 {
     manifest["sig"] = Value::String(hex(&sig.to_bytes()));
     let out = dir.join("manifest.json");
     std::fs::write(&out, manifest.to_string()).expect("could not write manifest.json");
-    println!("signed {version} for {} targets. {} -> attach to the {tag} release",
-             TARGETS.len(), out.display());
+    println!("signed {version} for {} targets: {}. it goes last into the server's \
+              release directory, next to {tag}/ with the agents", TARGETS.len(), out.display());
     0
 }
 
