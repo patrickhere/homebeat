@@ -144,7 +144,8 @@ fn daemon() -> ExitCode {
     };
     let identity = match homebeat_core::identity::Identity::load(&dir) {
         Ok(i) => i,
-        Err(_) => return fail("not enrolled. run: homebeat enroll <server_url> <token>".into()),
+        Err(e) if e == "not enrolled yet" => return fail("not enrolled. run: homebeat enroll <server_url> <token>".into()),
+        Err(e) => return fail(format!("could not read this machine's identity: {e}")),
     };
     #[cfg(windows)]
     if std::env::current_exe().ok().is_some_and(|p| p == std::path::Path::new(homebeat_core::service::BIN)) {
@@ -214,26 +215,24 @@ fn daemon() -> ExitCode {
                     };
                     let staged = homebeat_core::update::staged_version(&dir).as_deref() == Some(version.as_str());
                     if staged {
-                        eprintln!("update {version} is already staged for the next reboot");
+                        eprintln!("update {version} is already in place and runs after the next restart");
                     }
                     if !held && !staged {
                         let installed = homebeat_core::update::download(&artifact, &sha256)
                             .and_then(|bytes| homebeat_core::update::install(&bytes));
                         match installed {
                             Ok(path) => {
+                                // the new version records the update when it starts
+                                homebeat_core::update::record_staged(&dir, &version);
                                 #[cfg(unix)]
                                 {
                                     use std::os::unix::process::CommandExt;
-                                    homebeat_core::update::record_update(&dir, &version);
                                     eprintln!("installed {version}, restarting into it");
                                     let err = std::process::Command::new(path).arg("daemon").exec();
                                     eprintln!("could not restart into {version}: {err}");
                                 }
                                 #[cfg(windows)]
-                                {
-                                    homebeat_core::update::record_staged(&dir, &version);
-                                    eprintln!("update {version} is staged for the next reboot of {path}");
-                                }
+                                eprintln!("update {version} is staged for the next reboot of {path}");
                             }
                             Err(e) => {
                                 eprintln!("update to {version} failed: {e}. trying again in an hour");
@@ -269,37 +268,36 @@ fn unix_now() -> u64 {
         .map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn current_update_gate() -> Result<Option<String>, String> {
-    let dir = homebeat_core::state_dir()?;
-    let config = homebeat_core::identity::Config::load(&dir)?;
-    let id = homebeat_core::identity::Identity::load(&dir)?;
-    homebeat_core::client::update_gate(&config.server_url, &id.device_id, &id.device_secret)
-}
-
-/// look for a signed update, verify it, put it in place. run by hand or by
-/// the daemon once a day; the service restart does the actual swap-in.
+/// look for a signed update, verify it, put it in place. run by hand; the
+/// daemon does the same once a day. the restart does the actual swap-in,
+/// and the daemon records the update once it runs the new version.
 fn update() -> ExitCode {
     if homebeat_core::update::pinned_pubkey().is_none() {
         return fail(homebeat_core::update::NO_RELEASE_KEY.into());
     }
-    let url = match env::var("HOMEBEAT_MANIFEST_URL") {
-        Ok(url) => url,
-        Err(_) => match homebeat_core::state_dir().and_then(|dir| homebeat_core::identity::Config::load(&dir)) {
-            Ok(config) => homebeat_core::update::manifest_url(&config.server_url),
-            Err(e) => return fail(e),
-        },
+    let dir = match homebeat_core::state_dir() {
+        Ok(dir) => dir,
+        Err(e) => return fail(e),
     };
-    let current = homebeat_core::VERSION;
-    match homebeat_core::update::check(&url, current) {
+    let (config, id) = match homebeat_core::identity::Config::load(&dir)
+        .and_then(|c| homebeat_core::identity::Identity::load(&dir).map(|i| (c, i))) {
+        Ok(both) => both,
+        Err(e) => return fail(e),
+    };
+    // the gate first: it decides whether anything downloads
+    let gate = match homebeat_core::client::update_gate(&config.server_url, &id.device_id, &id.device_secret) {
+        Ok(gate) => gate,
+        Err(e) => return fail(format!("could not get this machine's release gate from {}: {e}",
+                                      config.server_url)),
+    };
+    let url = env::var("HOMEBEAT_MANIFEST_URL")
+        .unwrap_or_else(|_| homebeat_core::update::manifest_url(&config.server_url));
+    match homebeat_core::update::check(&url, homebeat_core::VERSION) {
         Ok(homebeat_core::update::Update::None { latest }) => {
             println!("up to date. latest available: {latest}");
             ExitCode::SUCCESS
         }
         Ok(homebeat_core::update::Update::Available { version, url: artifact, sha256 }) => {
-            let gate = match current_update_gate() {
-                Ok(gate) => gate,
-                Err(e) => return fail(e),
-            };
             if let Some(gate) = gate {
                 if !homebeat_core::update::version_at_most(&version, &gate) {
                     println!("update to {version} is held back at {gate}");
@@ -312,20 +310,11 @@ fn update() -> ExitCode {
             };
             match homebeat_core::update::install(&bytes) {
                 Ok(path) => {
+                    homebeat_core::update::record_staged(&dir, &version);
                     #[cfg(unix)]
-                    {
-                        if let Ok(dir) = homebeat_core::state_dir() {
-                            homebeat_core::update::record_update(&dir, &version);
-                        }
-                        println!("installed {version} at {path}. restart the agent to run it");
-                    }
+                    println!("installed {version} at {path}. restart the agent to run it");
                     #[cfg(windows)]
-                    {
-                        if let Ok(dir) = homebeat_core::state_dir() {
-                            homebeat_core::update::record_staged(&dir, &version);
-                        }
-                        println!("update {version} will replace {path} at the next reboot");
-                    }
+                    println!("update {version} will replace {path} at the next reboot");
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(format!("update to {version} failed: {e}")),

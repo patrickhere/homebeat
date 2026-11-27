@@ -142,16 +142,17 @@ pub fn download(url: &str, want_sha256: &str) -> Result<Vec<u8>, String> {
 
 /// remember what now runs here, so the agent self-report can answer
 /// "when did this machine last take an update"
-pub fn record_update(dir: &Path, version: &str) {
+fn record_update(dir: &Path, version: &str) {
     write_state(dir, "update.json", serde_json::json!({
         "version": version,
         "at": crate::collect::iso_now(),
     }));
 }
 
-/// windows swaps the binary in at the next boot, so the daemon notes what
-/// it staged. the same version is not staged again, and the first start on
-/// that version records the update.
+/// an installed update runs only after a restart (unix) or the next boot
+/// (windows), so what was put in place is noted here. the same version is
+/// not installed again, and the first start on that version records the
+/// update.
 pub fn record_staged(dir: &Path, version: &str) {
     write_state(dir, "staged.json", serde_json::json!({
         "version": version,
