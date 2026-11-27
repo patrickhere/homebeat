@@ -56,23 +56,23 @@ pub async fn enroll(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     }
 }
 
-fn device_credentials(app: &App, headers: &HeaderMap) -> Result<(String, i64), Response> {
+fn device_credentials(app: &App, headers: &HeaderMap) -> Result<(String, i64), Box<Response>> {
     let ip = ip_of(headers, app.trust_proxy);
     let device_id = headers.get("x-device-id").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
     let secret = headers.get("x-device-secret").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
     // no credentials at all is a lost agent, not a stolen id: its own
     // message, so a family machine's logs say the right thing
     if device_id.is_empty() || secret.is_empty() {
-        return Err(err(StatusCode::UNAUTHORIZED, "no device credentials sent"));
+        return Err(Box::new(err(StatusCode::UNAUTHORIZED, "no device credentials sent")));
     }
     let Some(interval) = app.store.auth_device(&device_id, &secret) else {
         if app.rl.over(&format!("checkin-bad:{ip}"), 20) {
-            return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many bad check-ins, try again in an hour"));
+            return Err(Box::new(err(StatusCode::TOO_MANY_REQUESTS, "too many bad check-ins, try again in an hour")));
         }
-        return Err(err(StatusCode::FORBIDDEN, "this device id belongs to another computer"));
+        return Err(Box::new(err(StatusCode::FORBIDDEN, "this device id belongs to another computer")));
     };
     if app.rl.over(&format!("checkin:{device_id}"), 120) {
-        return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many check-ins, try again in an hour"));
+        return Err(Box::new(err(StatusCode::TOO_MANY_REQUESTS, "too many check-ins, try again in an hour")));
     }
     Ok((device_id, interval))
 }
@@ -80,7 +80,7 @@ fn device_credentials(app: &App, headers: &HeaderMap) -> Result<(String, i64), R
 pub async fn update_gate(State(app): State<App>, headers: HeaderMap) -> Response {
     let (id, _) = match device_credentials(&app, &headers) {
         Ok(device) => device,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     match app.store.update_gate(&id) {
         Ok(gate) => Json(json!({"update_gate": gate})).into_response(),
@@ -92,7 +92,7 @@ pub async fn update_gate(State(app): State<App>, headers: HeaderMap) -> Response
 pub async fn checkin(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     let (device_id, interval) = match device_credentials(&app, &headers) {
         Ok(device) => device,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let gate = match app.store.update_gate(&device_id) {
         Ok(gate) => gate,

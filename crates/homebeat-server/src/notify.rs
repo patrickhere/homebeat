@@ -42,33 +42,33 @@ pub fn send(kind: &str, config: &str, title: &str, message: &str) -> Result<(), 
     let r = match kind {
         "ntfy" => {
             let Some(u) = url() else { return Err("ntfy channel: no url set".into()) };
-            a.post(u).send_json(&json!({ "title": title, "message": message, "tags": ["computer"] }))
+            a.post(u).send_json(json!({ "title": title, "message": message, "tags": ["computer"] }))
         }
         "gotify" => {
             let (Some(u), Some(t)) = (url(), token())
                 else { return Err("gotify channel: needs url and token".into()) };
             a.post(&format!("{}/message?token={t}", u.trim_end_matches('/')))
-                .send_json(&json!({ "title": title, "message": message }))
+                .send_json(json!({ "title": title, "message": message }))
         }
         "pushover" => {
             let (Some(t), Some(us)) = (token(), user())
                 else { return Err("pushover channel: needs token and user".into()) };
             a.post("https://api.pushover.net/1/messages.json")
-                .send_json(&json!({ "token": t, "user": us, "title": title, "message": message }))
+                .send_json(json!({ "token": t, "user": us, "title": title, "message": message }))
         }
         "telegram" => {
             let (Some(t), Some(c)) = (token(), user())
                 else { return Err("telegram channel: needs a bot token and a chat id".into()) };
             a.post(&format!("https://api.telegram.org/bot{t}/sendMessage"))
-                .send_json(&json!({ "chat_id": c, "text": format!("{title}: {message}") }))
+                .send_json(json!({ "chat_id": c, "text": format!("{title}: {message}") }))
         }
         "discord" => {
             let Some(u) = url() else { return Err("discord channel: no webhook url set".into()) };
-            a.post(u).send_json(&json!({ "content": format!("**{title}**\n{message}") }))
+            a.post(u).send_json(json!({ "content": format!("**{title}**\n{message}") }))
         }
         "webhook" => {
             let Some(u) = url() else { return Err("webhook channel: no url set".into()) };
-            a.post(u).send_json(&json!({ "title": title, "message": message }))
+            a.post(u).send_json(json!({ "title": title, "message": message }))
         }
         _ => return Err(format!("unknown channel kind: {kind}")),
     };

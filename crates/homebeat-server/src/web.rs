@@ -60,13 +60,13 @@ fn row_html(d: &store::Device, now: f64) -> String {
     if let Ok(list) = serde_json::from_str::<serde_json::Value>(&d.flags) {
         for f in list.as_array().into_iter().flatten() {
             flag_text.push_str(&format!(r#"<li class="{}">{}</li>"#,
-                esc(&f.get("level").and_then(|x| x.as_str()).unwrap_or("")),
+                esc(f.get("level").and_then(|x| x.as_str()).unwrap_or("")),
                 esc(f.get("text").and_then(|x| x.as_str()).unwrap_or(""))));
         }
     }
     format!(
         r#"<tr><td><span class="dot {}"></span> <a href="/devices/{}">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{} · {}</td><td><ul class="flags">{}</ul></td><td><form method="post" action="/devices/{}/group"><input name="group" value="{}" maxlength="40" placeholder="group"><button>set</button></form></td></tr>"#,
-        esc(&d.light), esc(&d.id), esc(&if d.hostname.is_empty() { &d.id } else { &d.hostname }),
+        esc(&d.light), esc(&d.id), esc(if d.hostname.is_empty() { &d.id } else { &d.hostname }),
         esc(&d.platform), esc(&d.os_name), esc(&d.agent_version), live, ago, flag_text,
         esc(&d.id), esc(&d.group_name))
 }
@@ -211,7 +211,7 @@ pub async fn set_new_devices_cap(State(app): State<App>, headers: HeaderMap, bod
         return r;
     }
     let raw = String::from_utf8_lossy(&body).to_string();
-    if let Some(cap) = form_value(&raw, "cap").parse::<i64>().ok() {
+    if let Ok(cap) = form_value(&raw, "cap").parse::<i64>() {
         app.store.set_new_devices_cap(cap);
     }
     Redirect::to("/tokens").into_response()
@@ -249,8 +249,8 @@ fn require_admin(app: &App, headers: &HeaderMap) -> Option<Response> {
 fn session_cookie(headers: &HeaderMap) -> Option<String> {
     headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|s| s.split(';'))
         .filter_map(|part| part.trim().strip_prefix("hb_session="))
-        .filter(|v| !v.is_empty())
-        .next().map(|v| v.to_string())
+        .find(|v| !v.is_empty())
+        .map(|v| v.to_string())
 }
 
 /// GET /login - start the oidc flow: mint a state + pkce pair, then off
@@ -453,7 +453,7 @@ pub async fn device(State(app): State<App>, headers: HeaderMap, Path(id): Path<S
         .and_then(|s| serde_json::from_str(s).ok());
     let mut header = format!(
         r#"<p><span class="dot {}"></span>{} · {} · {} · last check-in {}"#,
-        esc(&d.light), esc(&if d.hostname.is_empty() { &d.id } else { &d.hostname }),
+        esc(&d.light), esc(if d.hostname.is_empty() { &d.id } else { &d.hostname }),
         esc(&d.platform), live, ago);
     if let Some(person) = &d.person_name {
         header.push_str(&format!(" · {}'s", esc(person)));
@@ -490,23 +490,23 @@ pub async fn device(State(app): State<App>, headers: HeaderMap, Path(id): Path<S
     }
     if let Some((_, v)) = &report {
         body.push_str("<h2>the latest report</h2>");
-        body.push_str(&section(&v, "os", "the system", &[
+        body.push_str(&section(v, "os", "the system", &[
             ("platform", "platform"), ("name", "os"), ("version", "version"),
             ("build", "build"), ("arch", "arch"), ("pending_reboot", "waiting for a restart"),
             ("last_boot", "last boot")]));
-        body.push_str(&section(&v, "hardware", "the computer", &[
+        body.push_str(&section(v, "hardware", "the computer", &[
             ("manufacturer", "made by"), ("model", "model"), ("serial", "serial"),
             ("cpu", "processor"), ("cpu_cores", "cores"), ("memory_gb", "memory (gb)")]));
-        body.push_str(&section(&v, "agent", "the check-in program", &[
+        body.push_str(&section(v, "agent", "the check-in program", &[
             ("version", "version"), ("last_update", "last updated itself"),
             ("enrolled_at", "joined")]));
-        body.push_str(&section(&v, "battery", "battery", &[
+        body.push_str(&section(v, "battery", "battery", &[
             ("present", "present"), ("health_pct", "health (%)"), ("cycle_count", "cycles"),
             ("condition", "condition")]));
-        body.push_str(&section(&v, "backup", "backups", &[
+        body.push_str(&section(v, "backup", "backups", &[
             ("kind", "kind"), ("last", "last backup")]));
         body.push_str(&updates_html(v));
-        body.push_str(&section(&v, "security", "security", &[
+        body.push_str(&section(v, "security", "security", &[
             ("firewall_on", "firewall"), ("disk_encryption", "disk encryption"),
             ("gatekeeper", "gatekeeper"), ("sip", "sip"), ("av_name", "antivirus"),
             ("av_enabled", "antivirus on"), ("xprotect_version", "xprotect")]));
@@ -607,7 +607,7 @@ fn updates_html(v: &Value) -> String {
         rows.push_str(&format!("<tr><th>last installed</th><td>{}</td></tr>", esc(last)));
     }
     if !pending.is_empty() {
-        let shown: Vec<&str> = pending.iter().take(15).map(|s| *s).collect();
+        let shown: Vec<&str> = pending.iter().take(15).copied().collect();
         let extra = pending.len().min(15);
         let more = if pending.len() > extra { format!(" and {} more", pending.len() - extra) } else { String::new() };
         rows.push_str(&format!("<tr><th>waiting ({})</th><td>{}{more}</td></tr>",
@@ -696,10 +696,9 @@ pub async fn people(State(app): State<App>, headers: HeaderMap) -> Response {
             r#"<h2>{}</h2><p>{} <form method="post" action="/people/{id}/delete"><button>remove</button></form></p><ul>{machines}</ul>"#,
             esc(&name), esc(&note)));
     }
-    body.push_str(&format!(
-        r#"<form method="post" action="/people"><input name="name" placeholder="name" maxlength="60">
+    body.push_str(r#"<form method="post" action="/people"><input name="name" placeholder="name" maxlength="60">
            <input name="note" placeholder="a note (isp, router, anything)" maxlength="120">
-           <button>add a person</button></form><p><a href="/">back to computers</a></p>"#));
+           <button>add a person</button></form><p><a href="/">back to computers</a></p>"#);
     page("people", &body).into_response()
 }
 
