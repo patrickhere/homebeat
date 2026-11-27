@@ -533,20 +533,26 @@ fn uninstall() -> ExitCode {
         #[cfg(not(windows))]
         return fail("uninstall needs root. run: sudo homebeat uninstall".into());
     }
+    let mut removed = true;
     #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("launchctl")
             .args(["bootout", "system", homebeat_core::service::PLIST_PATH]).output();
-        let _ = std::fs::remove_file(homebeat_core::service::PLIST_PATH);
-        println!("service stopped and removed");
+        if remove_installed(homebeat_core::service::PLIST_PATH) {
+            println!("service stopped and removed");
+        } else {
+            removed = false;
+        }
     }
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("systemctl")
             .args(["disable", "--now", "homebeat"]).output();
-        let _ = std::fs::remove_file(homebeat_core::service::UNIT_PATH);
+        removed &= remove_installed(homebeat_core::service::UNIT_PATH);
         let _ = std::process::Command::new("systemctl").args(["daemon-reload"]).output();
-        println!("service stopped and removed");
+        if removed {
+            println!("service stopped and removed");
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -569,12 +575,31 @@ fn uninstall() -> ExitCode {
         }
         println!("task stopped and removed");
     }
-    let _ = std::fs::remove_file(homebeat_core::service::BIN);
+    removed &= remove_installed(homebeat_core::service::BIN);
     if let Ok(dir) = homebeat_core::state_dir() {
         println!("the agent's identity files are still in {} - remove that folder to forget this machine",
                  dir.display());
     }
-    ExitCode::SUCCESS
+    if removed { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// remove a file install put in place. already gone is fine, anything else
+/// is said out loud. windows can't delete the exe that's running this
+/// uninstall, so that one goes at the next boot.
+fn remove_installed(path: &str) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            #[cfg(windows)]
+            if homebeat_core::update::delete_on_reboot(std::path::Path::new(path)).is_ok() {
+                println!("{path} is running, so it is removed at the next reboot");
+                return true;
+            }
+            eprintln!("could not remove {path}: {e}");
+            false
+        }
+    }
 }
 
 fn status() -> ExitCode {

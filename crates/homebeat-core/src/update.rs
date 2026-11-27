@@ -303,6 +303,18 @@ fn replace_on_reboot(from: &std::path::Path, to: &std::path::Path) -> std::io::R
     if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// windows won't delete a running exe, so uninstall from the installed
+/// copy queues its removal for the next boot
+#[cfg(windows)]
+pub fn delete_on_reboot(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+    let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // nul-terminated, alive through the call; a null target means delete
+    let ok = unsafe { MoveFileExW(path.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
 fn http_get(url: &str, seconds: u64, limit: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder()
