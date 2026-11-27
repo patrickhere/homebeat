@@ -9,7 +9,9 @@
 #
 #   curl -fsSL <repo>/install.sh | sudo HOMEBEAT_SERVER=https://your-server HOMEBEAT_TOKEN=<token> sh
 #
-# without them it prints the two commands to run next.
+# without them it prints the two commands to run next. on a machine that
+# is already enrolled, a rerun upgrades it: same identity, new binary,
+# service restarted.
 #
 # overrides for testing: HOMEBEAT_RELEASE (a base url), HOMEBEAT_BIN_DIR,
 # HOMEBEAT_SKIP_SERVICE=1 (binary only, no root needed then).
@@ -54,7 +56,12 @@ install -m 755 "$tmp" "$BIN_DIR/homebeat"
 echo "binary installed at $BIN_DIR/homebeat"
 
 # install refuses a machine that isn't enrolled, so enroll comes first
-if [ "$SKIP_SERVICE" != "1" ] && [ -n "${HOMEBEAT_SERVER:-}" ] && [ -n "${HOMEBEAT_TOKEN:-}" ]; then
+if [ "$SKIP_SERVICE" != "1" ] && "$BIN_DIR/homebeat" status | grep -q '^enrolled as'; then
+    # a rerun is an upgrade: enrolling again would make this a new device
+    # and leave the old one looking offline
+    echo "already enrolled, keeping this machine's identity"
+    "$BIN_DIR/homebeat" install
+elif [ "$SKIP_SERVICE" != "1" ] && [ -n "${HOMEBEAT_SERVER:-}" ] && [ -n "${HOMEBEAT_TOKEN:-}" ]; then
     # enroll's "next: sudo homebeat install" hint is the very next line here
     enrolled=$("$BIN_DIR/homebeat" enroll "$HOMEBEAT_SERVER" "$HOMEBEAT_TOKEN")
     printf '%s\n' "$enrolled" | sed -e '/^next: /d' -e '/^$/d'

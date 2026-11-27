@@ -429,6 +429,10 @@ fn install() -> ExitCode {
             let _ = std::fs::remove_file(bin);
             return fail(format!("could not write the launchd plist: {e}"));
         }
+        // a reinstall over a loaded agent: bootstrap refuses a loaded
+        // service, and the old process would keep the old binary
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootout", &format!("system/{}", homebeat_core::service::LABEL)]).output();
         let out = std::process::Command::new("launchctl")
             .args(["bootstrap", "system", homebeat_core::service::PLIST_PATH]).output();
         match out {
@@ -468,7 +472,7 @@ fn install() -> ExitCode {
             }
         }
         let out = std::process::Command::new("systemctl")
-            .args(["enable", "--now", "homebeat"]).output();
+            .args(["enable", "homebeat"]).output();
         match out {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
@@ -482,6 +486,10 @@ fn install() -> ExitCode {
                 return fail(format!("systemctl would not run: {e}"));
             }
         }
+        // restart, not start: a reinstall over a running agent would leave
+        // the old process up, and the check below would pass on it. a
+        // failed restart is caught by that check
+        let _ = std::process::Command::new("systemctl").args(["restart", "homebeat"]).output();
         // a unit whose binary can't run still "starts": the exec fails a
         // moment later and systemd waits RestartSec to try again
         std::thread::sleep(std::time::Duration::from_secs(2));
