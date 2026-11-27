@@ -17,8 +17,11 @@ it somewhere real (password manager, encrypted drive).
 
 1. tag: `git tag v0.2.0 && git push origin v0.2.0`
 2. ci builds all 4 targets and opens a **draft** release with the binaries
-3. locally, sign the manifest over the artifacts:
+3. locally, check the key matches the one baked into the builds (the
+   `HOMEBEAT_UPDATE_PUBKEY` in release.yml), then sign the manifest over
+   the artifacts:
 
+       cargo run -p homebeat-release -- pubkey --key homebeat-release.key
        gh release download v0.2.0 --pattern 'homebeat-*' --dir release
        cargo run -p homebeat-release -- sign 0.2.0 release --key homebeat-release.key
 

@@ -9,6 +9,7 @@ homebeat-release - keygen and manifest signing for homebeat releases
 
 usage:
   homebeat-release keygen [--out <key-file>]      once; prints the public key hex
+  homebeat-release pubkey [--key <key-file>]      prints the key's public half
   homebeat-release sign <version> <artifact-dir> [--key <key-file>] [--base <artifact-url>]
       writes manifest.json next to the artifacts
 
@@ -21,6 +22,16 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("keygen") => keygen(flag(&args, "--out").as_deref().unwrap_or("homebeat-release.key")),
         Some("sign") => sign(&args[1..]),
+        Some("pubkey") => match read_key(flag(&args, "--key").as_deref().unwrap_or("homebeat-release.key")) {
+            Ok(key) => {
+                println!("{}", hex(&key.verifying_key().to_bytes()));
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             2
@@ -75,14 +86,13 @@ fn sign(args: &[String]) -> i32 {
         eprintln!("{} is not a directory", dir.display());
         return 2;
     }
-    let key_hex = match std::fs::read_to_string(&key_file) {
-        Ok(h) => h.trim().to_string(),
+    let key = match read_key(&key_file) {
+        Ok(key) => key,
         Err(e) => {
-            eprintln!("could not read {key_file}: {e}");
+            eprintln!("{e}");
             return 1;
         }
     };
-    let key = SigningKey::from_bytes(&hex_to_arr::<32>(&key_hex));
     let tag = format!("v{version}");
     let base = flag(args, "--base").or_else(|| flag(args, "--repo")
         .map(|repo| format!("https://github.com/{repo}/releases/download/{tag}")))
@@ -113,6 +123,16 @@ fn sign(args: &[String]) -> i32 {
              TARGETS.len(), out.display());
     println!("verify with: cargo test -p homebeat-core update::");
     0
+}
+
+fn read_key(key_file: &str) -> Result<SigningKey, String> {
+    let key_hex = std::fs::read_to_string(key_file)
+        .map_err(|e| format!("could not read {key_file}: {e}"))?;
+    let key_hex = key_hex.trim();
+    if key_hex.len() != 64 || !key_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{key_file} is not a 64-character hex key"));
+    }
+    Ok(SigningKey::from_bytes(&hex_to_arr::<32>(key_hex)))
 }
 
 /// the artifact naming ci uses, kept in one place both sides agree on
