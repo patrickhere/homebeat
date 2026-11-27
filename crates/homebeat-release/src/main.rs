@@ -11,8 +11,10 @@ homebeat-release - keygen and manifest signing for homebeat releases
 usage:
   homebeat-release keygen [--out <key-file>]      once; prints the public key hex
   homebeat-release pubkey [--key <key-file>]      prints the key's public half
-  homebeat-release sign <version> <artifact-dir> [--key <key-file>] [--base <artifact-url>]
-      writes manifest.json next to the artifacts
+  homebeat-release sign <version> <artifact-dir> [--key <key-file>] [--base <artifact-url> | --repo <owner/name>]
+      writes manifest.json next to the artifacts. --base is where agents
+      download from, --repo points at that repo's github release, and
+      without either the urls are relative to the manifest
 
 the private key file never leaves this machine and never enters the repo.
 the printed public key is baked into agent builds via
@@ -51,11 +53,17 @@ fn keygen(out: &str) -> i32 {
         return 1;
     }
     let key = SigningKey::generate(&mut getrandom::rand_core::UnwrapErr(getrandom::SysRng));
-    std::fs::write(out, hex(&key.to_bytes())).expect("could not write the key file");
+    // 0600 from the first byte: the key is never readable by others, not
+    // even between the write and a chmod
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600));
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options.open(out)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, hex(&key.to_bytes()).as_bytes()));
+    if let Err(e) = written {
+        eprintln!("could not write {out}: {e}");
+        return 1;
     }
     println!("private key: {out} (0600). keep it; losing it means re-releasing every install.");
     println!("public key hex (commit this, bake it via HOMEBEAT_UPDATE_PUBKEY):");
@@ -114,7 +122,6 @@ fn sign(args: &[String]) -> i32 {
     std::fs::write(&out, manifest.to_string()).expect("could not write manifest.json");
     println!("signed {version} for {} targets. {} -> attach to the {tag} release",
              TARGETS.len(), out.display());
-    println!("verify with: cargo test -p homebeat-core update::");
     0
 }
 
@@ -125,7 +132,12 @@ fn read_key(key_file: &str) -> Result<SigningKey, String> {
     if key_hex.len() != 64 || !key_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("{key_file} is not a 64-character hex key"));
     }
-    Ok(SigningKey::from_bytes(&hex_to_arr::<32>(key_hex)))
+    let mut bytes = [0u8; 32];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16)
+            .map_err(|e| format!("{key_file} is not a 64-character hex key: {e}"))?;
+    }
+    Ok(SigningKey::from_bytes(&bytes))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -134,12 +146,4 @@ fn hex(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-
-fn hex_to_arr<const N: usize>(s: &str) -> [u8; N] {
-    let mut out = [0u8; N];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap_or(0);
-    }
-    out
 }
