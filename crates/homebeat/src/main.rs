@@ -251,6 +251,12 @@ fn daemon() -> ExitCode {
                 }
             }
         }
+        #[cfg(windows)]
+        if installed && homebeat_core::service::log_full(&dir) {
+            if let Err(e) = homebeat_core::service::log_to_file(&dir) {
+                eprintln!("{e}");
+            }
+        }
         // a little jitter so a family of machines doesn't thunder at once
         let spread = interval / 5;
         let wobble = std::time::SystemTime::now()
@@ -381,6 +387,15 @@ fn install() -> ExitCode {
     // puts it there first): copying a file onto itself would empty it
     let same = std::fs::canonicalize(&exe).ok()
         .is_some_and(|a| std::fs::canonicalize(bin).ok() == Some(a));
+    // windows copies the read-only attribute too (a download from a
+    // read-only share, a zip), and a read-only destination refuses the
+    // copy with "access is denied". cleared on both sides of the copy
+    #[cfg(windows)]
+    if !same {
+        if let Err(e) = clear_readonly(bin) {
+            return fail(e);
+        }
+    }
     let copied = if same { Ok(0) } else { std::fs::copy(&exe, bin) };
     if let Err(e) = copied {
         // text file busy (unix) or a sharing violation (windows): the agent
@@ -399,19 +414,9 @@ fn install() -> ExitCode {
             return fail(format!("could not make {bin} executable: {e}"));
         }
     }
-    // windows copies the read-only attribute too (a download from a
-    // read-only share, a zip), and then every later install or update
-    // is refused with "access is denied"
     #[cfg(windows)]
-    {
-        let cleared = std::fs::metadata(bin).and_then(|m| {
-            let mut p = m.permissions();
-            p.set_readonly(false);
-            std::fs::set_permissions(bin, p)
-        });
-        if let Err(e) = cleared {
-            return fail(format!("could not clear the read-only flag on {bin}: {e}"));
-        }
+    if let Err(e) = clear_readonly(bin) {
+        return fail(e);
     }
 
     #[cfg(target_os = "macos")]
@@ -477,6 +482,14 @@ fn install() -> ExitCode {
                 return fail(format!("systemctl would not run: {e}"));
             }
         }
+        // a unit whose binary can't run still "starts": the exec fails a
+        // moment later and systemd waits RestartSec to try again
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let active = std::process::Command::new("systemctl").args(["is-active", "--quiet", "homebeat"])
+            .status().is_ok_and(|s| s.success());
+        if !active {
+            return fail("the homebeat service did not stay up. see: journalctl -u homebeat".into());
+        }
         println!("installed");
         println!("the agent runs at boot as the homebeat service");
     }
@@ -505,6 +518,21 @@ fn install() -> ExitCode {
         println!("the agent starts at boot as the homebeat task");
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(windows)]
+fn clear_readonly(path: &str) -> Result<(), String> {
+    let mut permissions = match std::fs::metadata(path) {
+        Ok(m) => m.permissions(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not read {path}: {e}")),
+    };
+    if !permissions.readonly() {
+        return Ok(());
+    }
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions)
+        .map_err(|e| format!("could not clear the read-only flag on {path}: {e}"))
 }
 
 #[cfg(windows)]
@@ -591,10 +619,20 @@ fn remove_installed(path: &str) -> bool {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => {
+            // a running exe can still be renamed: moved aside, its path is
+            // free at once, and a reinstall before the reboot is not then
+            // deleted by the queued removal
             #[cfg(windows)]
-            if homebeat_core::update::delete_on_reboot(std::path::Path::new(path)).is_ok() {
-                println!("{path} is running, so it is removed at the next reboot");
-                return true;
+            {
+                let aside = format!("{path}.removed-{}", std::process::id());
+                if std::fs::rename(path, &aside).is_ok() {
+                    match homebeat_core::update::delete_on_reboot(std::path::Path::new(&aside)) {
+                        Ok(()) => println!("{path} is running, so it is removed at the next reboot"),
+                        Err(e) => println!("{path} is running, so it moved to {aside}. \
+                                            delete that after a reboot ({e})"),
+                    }
+                    return true;
+                }
             }
             eprintln!("could not remove {path}: {e}");
             false

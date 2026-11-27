@@ -110,28 +110,24 @@ fn pacman_pending() -> Option<Vec<String>> {
     Some(names)
 }
 
-/// dpkg's own log answers "when did the last update land" on the debian
-/// family
+/// dpkg rewrites a package's file list in /var/lib/dpkg/info on every
+/// install and upgrade, so the newest list is the last update on the
+/// debian family. its mtime is a real instant: dpkg.log has no offset,
+/// and logrotate empties it every month
 #[cfg(target_os = "linux")]
 fn dpkg_last() -> Value {
-    match std::fs::read_to_string("/var/log/dpkg.log") {
-        Ok(raw) => dpkg_last_from(&raw),
-        Err(_) => Value::Null,
-    }
+    newest_list(std::path::Path::new("/var/lib/dpkg/info"))
 }
 
-/// testable: the log is append-only, so the last "status installed" line
-/// is the newest, and its first two fields are date and time
 #[cfg(target_os = "linux")]
-fn dpkg_last_from(raw: &str) -> Value {
-    let last = raw.lines().rev()
-        .find(|l| l.contains(" status installed "))
-        .and_then(|l| l.split_whitespace().next().and_then(|d|
-            l.split_whitespace().nth(1).map(|t| format!("{d} {t}"))));
-    match last {
-        Some(ts) => crate::collect::linux_local_utc(&ts).map(Value::String).unwrap_or(Value::Null),
-        None => Value::Null,
-    }
+fn newest_list(dir: &std::path::Path) -> Value {
+    std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "list"))
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .max()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| Value::String(crate::collect::iso_from_epoch(d.as_secs())))
+        .unwrap_or(Value::Null)
 }
 
 /// pacman logs every transaction, e.g.
@@ -396,11 +392,17 @@ mod linux_tests {
     }
 
     #[test]
-    fn the_dpkg_log_dates_the_last_install() {
-        let raw = "2026-11-24 10:00:00 status installed curl:amd64 8.4.0\n\
-                   2026-11-25 12:00:00 configure git:amd64 1.2\n";
-        assert_eq!(dpkg_last_from(raw), crate::collect::linux_local_utc("2026-11-24 10:00:00").unwrap());
-        assert_eq!(dpkg_last_from("nothing here"), Value::Null);
+    fn the_newest_dpkg_file_list_dates_the_last_install() {
+        let dir = std::env::temp_dir().join(format!("homebeat-dpkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(newest_list(&dir), Value::Null);
+        let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        for (name, secs) in [("curl:amd64.list", 1795579506), ("git.list", 1700000000), ("newer.md5sums", 1800000000)] {
+            std::fs::File::create(dir.join(name)).unwrap().set_modified(at(secs)).unwrap();
+        }
+        assert_eq!(newest_list(&dir), "2026-11-25T04:05:06Z");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
