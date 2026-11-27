@@ -206,7 +206,7 @@ fn daemon() -> ExitCode {
                     // the channel's ceiling decides before anything downloads:
                     // a held-back machine costs nothing and says so once a day
                     let held = match gate.as_deref() {
-                        Some(gate) if !version_at_most(&version, gate) => {
+                        Some(gate) if !homebeat_core::update::version_at_most(&version, gate) => {
                             eprintln!("update to {version} is held back: this machine's channel is gated at {gate}");
                             true
                         }
@@ -269,22 +269,6 @@ fn unix_now() -> u64 {
         .map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// "0.2.0" <= "0.10.0", numerically per dot, missing parts are zero.
-/// this is the whole semver machinery a family updater needs
-fn version_at_most(v: &str, gate: &str) -> bool {
-    let parts = |s: &str| -> Option<Vec<u64>> {
-        s.strip_prefix('v').unwrap_or(s).split('.').map(|p| p.parse::<u64>().ok()).collect()
-    };
-    let (Some(a), Some(b)) = (parts(v), parts(gate)) else { return false };
-    for i in 0..a.len().max(b.len()) {
-        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
-        if x != y {
-            return x < y;
-        }
-    }
-    true
-}
-
 fn current_update_gate() -> Result<Option<String>, String> {
     let dir = homebeat_core::state_dir()?;
     let config = homebeat_core::identity::Config::load(&dir)?;
@@ -317,7 +301,7 @@ fn update() -> ExitCode {
                 Err(e) => return fail(e),
             };
             if let Some(gate) = gate {
-                if !version_at_most(&version, &gate) {
+                if !homebeat_core::update::version_at_most(&version, &gate) {
                     println!("update to {version} is held back at {gate}");
                     return ExitCode::SUCCESS;
                 }
@@ -676,16 +660,6 @@ try {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 
-    #[test]
-    fn versions_compare_numerically_not_lexicographically() {
-        assert!(version_at_most("0.2.0", "0.2.0"));
-        assert!(version_at_most("0.2.0", "0.10.0"));
-        assert!(!version_at_most("0.10.0", "0.2.0"));
-        assert!(version_at_most("0.2", "0.2.1"));
-        assert!(!version_at_most("1.0.0", "0.9.9"));
-        assert!(!version_at_most("1.0.0", "banana"));
-        assert!(!version_at_most("0.1.0", "9x"));
-    }
     #[test]
     fn durations_read_like_a_person() {
         assert_eq!(pretty_duration(0), "0 s");

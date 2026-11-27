@@ -49,13 +49,25 @@ pub fn target_triple() -> &'static str {
 /// is `other` a newer dotted version than `mine`? simple numeric compare;
 /// anything unparseable is not newer.
 pub fn is_newer(mine: &str, other: &str) -> bool {
-    let nums = |v: &str| -> Option<Vec<u64>> {
-        v.trim_start_matches('v').split('.').map(|p| p.trim().parse().ok()).collect()
+    compare_versions(mine, other) == Some(std::cmp::Ordering::Less)
+}
+
+/// the gate check: an unreadable version or gate holds the update back
+pub fn version_at_most(v: &str, gate: &str) -> bool {
+    compare_versions(v, gate).is_some_and(|o| o.is_le())
+}
+
+/// numerically per dot, missing parts are zero ("0.2" == "0.2.0"), None
+/// when either side isn't a version
+fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let parts = |v: &str| -> Option<Vec<u64>> {
+        let v = v.trim();
+        v.strip_prefix('v').unwrap_or(v).split('.').map(|p| p.parse().ok()).collect()
     };
-    match (nums(mine), nums(other)) {
-        (Some(a), Some(b)) => a < b,
-        _ => false,
-    }
+    let (a, b) = (parts(a)?, parts(b)?);
+    let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+    Some((0..a.len().max(b.len())).map(|i| at(&a, i).cmp(&at(&b, i)))
+        .find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal))
 }
 
 /// what the agent does about an update
@@ -373,6 +385,21 @@ mod tests {
         assert!(!is_newer("0.2.0", "0.1.9"));
         assert!(!is_newer("0.1.0", "not-a-version"));
         assert!(!is_newer("0.1.0", "0.1.0"));
+        assert!(!is_newer("0.2", "0.2.0"));
+        assert!(!is_newer("0.2.0", "0.2"));
+        assert!(is_newer("0.2", "0.2.1"));
+    }
+
+    #[test]
+    fn the_gate_compares_the_same_way_and_holds_on_nonsense() {
+        assert!(version_at_most("0.2.0", "0.2.0"));
+        assert!(version_at_most("0.2.0", "0.2"));
+        assert!(version_at_most("0.2.0", "0.10.0"));
+        assert!(!version_at_most("0.10.0", "0.2.0"));
+        assert!(version_at_most("0.2", "0.2.1"));
+        assert!(!version_at_most("1.0.0", "0.9.9"));
+        assert!(!version_at_most("1.0.0", "banana"));
+        assert!(!version_at_most("0.1.0", "9x"));
     }
 
     #[test]
