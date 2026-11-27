@@ -377,7 +377,12 @@ fn install() -> ExitCode {
             return fail(format!("cannot create {}: {e}", parent.display()));
         }
     }
-    if let Err(e) = std::fs::copy(&exe, bin) {
+    // install run from the installed binary itself (the one-line installer
+    // puts it there first): copying a file onto itself would empty it
+    let same = std::fs::canonicalize(&exe).ok()
+        .is_some_and(|a| std::fs::canonicalize(bin).ok() == Some(a));
+    let copied = if same { Ok(0) } else { std::fs::copy(&exe, bin) };
+    if let Err(e) = copied {
         // text file busy (unix) or a sharing violation (windows): the agent
         // being replaced is running
         let busy = e.raw_os_error() == Some(if cfg!(windows) { 32 } else { 26 });
@@ -392,6 +397,20 @@ fn install() -> ExitCode {
         use std::os::unix::fs::PermissionsExt;
         if let Err(e) = std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)) {
             return fail(format!("could not make {bin} executable: {e}"));
+        }
+    }
+    // windows copies the read-only attribute too (a download from a
+    // read-only share, a zip), and then every later install or update
+    // is refused with "access is denied"
+    #[cfg(windows)]
+    {
+        let cleared = std::fs::metadata(bin).and_then(|m| {
+            let mut p = m.permissions();
+            p.set_readonly(false);
+            std::fs::set_permissions(bin, p)
+        });
+        if let Err(e) = cleared {
+            return fail(format!("could not clear the read-only flag on {bin}: {e}"));
         }
     }
 
