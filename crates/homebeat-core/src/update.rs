@@ -6,8 +6,12 @@ use sha2::{Digest, Sha256};
 /// signed self-updates. the manifest travels with each release, signature
 /// gated rather than secret: anyone can host or read it, and only the
 /// release key's signature makes the agent act on it.
-pub const MANIFEST_URL: &str =
-    "https://github.com/patrickhere/homebeat/releases/latest/download/manifest.json";
+pub fn manifest_url(server: &str) -> String {
+    format!("{}/api/releases/manifest.json", server.trim_end_matches('/'))
+}
+
+pub const NO_RELEASE_KEY: &str = "this build has no release key pinned, so it cannot self-update. \
+                    reinstall from a release to get updatable builds";
 
 /// the release public key, baked in at build time from the environment.
 /// release builds pass HOMEBEAT_UPDATE_PUBKEY=<hex>; without it the binary
@@ -63,12 +67,21 @@ pub enum Update {
 /// and the caller (person or daemon) chooses.
 pub fn check(manifest_url: &str, current: &str) -> Result<Update, String> {
     let Some(key) = pinned_pubkey() else {
-        return Err("this build has no release key pinned, so it cannot self-update. \
-                    reinstall from a release to get updatable builds".into());
+        return Err(NO_RELEASE_KEY.into());
     };
-    let body = http_get(manifest_url).ok_or("could not reach the manifest")?;
+    let body = http_get(manifest_url, 30, 1024 * 1024)?;
     let text = String::from_utf8_lossy(&body).to_string();
-    verify_manifest(&text, &key, current)
+    match verify_manifest(&text, &key, current)? {
+        Update::Available { version, url, sha256 } => {
+            let url = url::Url::parse(manifest_url).and_then(|base| base.join(&url))
+                .map_err(|e| format!("invalid release url: {e}"))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err("the artifact needs an http or https url".into());
+            }
+            Ok(Update::Available { version, url: url.into(), sha256 })
+        }
+        current => Ok(current),
+    }
 }
 
 /// testable core: a manifest text -> a decision. a bad signature, a bad
@@ -107,7 +120,7 @@ pub fn verify_manifest(text: &str, key: &VerifyingKey, current: &str) -> Result<
 
 /// download the update and verify its hash before anything touches disk
 pub fn download(url: &str, want_sha256: &str) -> Result<Vec<u8>, String> {
-    let bytes = http_get(url).ok_or("could not download the update")?;
+    let bytes = http_get(url, 120, 256 * 1024 * 1024)?;
     if !sha256_str(&bytes).eq_ignore_ascii_case(want_sha256) {
         return Err("the download did not match the manifest's checksum".into());
     }
@@ -177,14 +190,18 @@ fn replace_on_reboot(from: &std::path::Path, to: &std::path::Path) -> std::io::R
     if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
-fn http_get(url: &str) -> Option<Vec<u8>> {
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder().http_status_as_error(true).build());
-    let mut resp = agent.get(url).call().ok()?;
-    let mut bytes = Vec::new();
+fn http_get(url: &str, seconds: u64, limit: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    resp.body_mut().as_reader().take(256 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(seconds))).build());
+    let mut resp = agent.get(url).call().map_err(|e| format!("release request failed: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.body_mut().as_reader().take(limit + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("could not read release data: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err("release file is too large".into());
+    }
+    Ok(bytes)
 }
 
 pub fn sha256_str(bytes: &[u8]) -> String {
@@ -215,6 +232,27 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use ed25519_dalek::ed25519::signature::Signer;
     use serde_json::json;
+
+    #[test]
+    fn stalled_response_body_respects_the_download_deadline() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            conn.read(&mut request).unwrap();
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nx").unwrap();
+            hold.recv_timeout(std::time::Duration::from_secs(6)).ok();
+        });
+        let start = std::time::Instant::now();
+        assert!(http_get(&url, 1, 1024).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        drop(release);
+        peer.join().unwrap();
+    }
 
     fn fresh_key() -> SigningKey {
         SigningKey::generate(&mut getrandom::rand_core::UnwrapErr(getrandom::SysRng))

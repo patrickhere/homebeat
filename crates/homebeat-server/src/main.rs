@@ -1,3 +1,4 @@
+mod releases;
 mod api;
 mod auth;
 mod flags;
@@ -130,6 +131,10 @@ fn main() {
         .route("/api/update-gate", post(api::update_gate))
         .route("/api/checkin", post(api::checkin))
         .with_state(app.clone());
+    let router = match std::env::var_os("HOMEBEAT_RELEASE_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => router.merge(releases::routes(dir.into())),
+        None => router,
+    };
     // the quiet watcher: a machine that vanishes is the one thing the
     // dashboard cannot show on its own, because it stopped reporting.
     // one ping when it goes quiet, its check-ins clear the flag so the

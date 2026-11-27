@@ -9,7 +9,7 @@ homebeat-release - keygen and manifest signing for homebeat releases
 
 usage:
   homebeat-release keygen [--out <key-file>]      once; prints the public key hex
-  homebeat-release sign <version> <artifact-dir> [--key <key-file>]
+  homebeat-release sign <version> <artifact-dir> [--key <key-file>] [--base <artifact-url>]
       writes manifest.json next to the artifacts
 
 the private key file never leaves this machine and never enters the repo.
@@ -83,11 +83,10 @@ fn sign(args: &[String]) -> i32 {
         }
     };
     let key = SigningKey::from_bytes(&hex_to_arr::<32>(&key_hex));
-    let repo = flag(args, "--repo").unwrap_or_else(|| "patrickhere/homebeat".into());
     let tag = format!("v{version}");
-    // the default points at the github release; --base serves a local dir
-    // for testing the whole flow against a plain http server
-    let base = flag(args, "--base").unwrap_or_else(|| format!("https://github.com/{repo}/releases/download/{tag}"));
+    let base = flag(args, "--base").or_else(|| flag(args, "--repo")
+        .map(|repo| format!("https://github.com/{repo}/releases/download/{tag}")))
+        .unwrap_or_else(|| tag.clone());
 
     let mut artifacts = Vec::new();
     for target in TARGETS {

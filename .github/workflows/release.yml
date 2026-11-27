@@ -64,8 +64,4 @@ jobs:
             release/*
       - name: remind the signer
         run: |
-          echo "draft created with artifacts. to finish:"
-          echo "  gh release download ${{ github.ref_name }} --pattern 'homebeat-*' --dir ."
-          echo "  cargo run -p homebeat-release -- sign ${{ github.ref_name }} <dir>"
-          echo "  gh release upload ${{ github.ref_name }} <dir>/manifest.json"
-          echo "  gh release edit ${{ github.ref_name }} --draft=false"
+          echo "draft release ready. follow docs/RELEASE.md to sign the files and publish the update feed."

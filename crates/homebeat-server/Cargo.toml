@@ -13,5 +13,5 @@ rand = "0.9"
 ureq = { version = "3.5.2", features = ["json"] }
 base64 = "0.22"
 
-[dev-dependencies]
-tower = "0.5"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs"] }

@@ -146,6 +146,12 @@ fn daemon() -> ExitCode {
         Ok(i) => i,
         Err(_) => return fail("not enrolled. run: homebeat enroll <server_url> <token>".into()),
     };
+    #[cfg(windows)]
+    if std::env::current_exe().ok().is_some_and(|p| p == std::path::Path::new(homebeat_core::service::BIN)) {
+        if let Err(e) = set_task_power_settings(homebeat_core::service::TASK_NAME) {
+            eprintln!("{e}");
+        }
+    }
     // dev/tests only: pins the interval and ignores what the server says
     let pinned = env::var("HOMEBEAT_CHECKIN_INTERVAL").ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -174,34 +180,37 @@ fn daemon() -> ExitCode {
         if let Some(gate) = reply.ok().filter(|_| due).and_then(|out| homebeat_core::client::gate_from(&out).ok()) {
             last_update_check = Some(std::time::Instant::now());
             let url = env::var("HOMEBEAT_MANIFEST_URL")
-                .unwrap_or_else(|_| homebeat_core::update::MANIFEST_URL.into());
-            if let Ok(homebeat_core::update::Update::Available { version, url: artifact, sha256 }) =
-                   homebeat_core::update::check(&url, homebeat_core::VERSION) {
-                // the channel's ceiling decides before anything downloads:
-                // a held-back machine costs nothing and says so once a day
-                let held = match gate.as_deref() {
-                    Some(gate) if !version_at_most(&version, gate) => {
-                        eprintln!("update to {version} is held back: this machine's channel is gated at {gate}");
-                        true
-                    }
-                    _ => false,
-                };
-                if !held {
-                    let installed = homebeat_core::update::download(&artifact, &sha256)
-                        .and_then(|bytes| homebeat_core::update::install(&bytes));
-                    match installed {
-                        Ok(path) => {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::process::CommandExt;
-                                homebeat_core::update::record_update(&version);
-                                let err = std::process::Command::new(path).arg("daemon").exec();
-                                eprintln!("could not restart into {version}: {err}");
-                            }
-                            #[cfg(windows)]
-                            eprintln!("update {version} is staged for the next reboot of {path}");
+                .unwrap_or_else(|_| homebeat_core::update::manifest_url(&config.server_url));
+            match homebeat_core::update::check(&url, homebeat_core::VERSION) {
+                Err(e) => eprintln!("update check failed: {e}"),
+                Ok(homebeat_core::update::Update::None { .. }) => {}
+                Ok(homebeat_core::update::Update::Available { version, url: artifact, sha256 }) => {
+                    // the channel's ceiling decides before anything downloads:
+                    // a held-back machine costs nothing and says so once a day
+                    let held = match gate.as_deref() {
+                        Some(gate) if !version_at_most(&version, gate) => {
+                            eprintln!("update to {version} is held back: this machine's channel is gated at {gate}");
+                            true
                         }
-                        Err(e) => eprintln!("update to {version} failed: {e}"),
+                        _ => false,
+                    };
+                    if !held {
+                        let installed = homebeat_core::update::download(&artifact, &sha256)
+                            .and_then(|bytes| homebeat_core::update::install(&bytes));
+                        match installed {
+                            Ok(path) => {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::process::CommandExt;
+                                    homebeat_core::update::record_update(&version);
+                                    let err = std::process::Command::new(path).arg("daemon").exec();
+                                    eprintln!("could not restart into {version}: {err}");
+                                }
+                                #[cfg(windows)]
+                                eprintln!("update {version} is staged for the next reboot of {path}");
+                            }
+                            Err(e) => eprintln!("update to {version} failed: {e}"),
+                        }
                     }
                 }
             }
@@ -254,8 +263,16 @@ fn current_update_gate() -> Result<Option<String>, String> {
 /// look for a signed update, verify it, put it in place. run by hand or by
 /// the daemon once a day; the service restart does the actual swap-in.
 fn update() -> ExitCode {
-    let url = env::var("HOMEBEAT_MANIFEST_URL")
-        .unwrap_or_else(|_| homebeat_core::update::MANIFEST_URL.into());
+    if homebeat_core::update::pinned_pubkey().is_none() {
+        return fail(homebeat_core::update::NO_RELEASE_KEY.into());
+    }
+    let url = match env::var("HOMEBEAT_MANIFEST_URL") {
+        Ok(url) => url,
+        Err(_) => match homebeat_core::state_dir().and_then(|dir| homebeat_core::identity::Config::load(&dir)) {
+            Ok(config) => homebeat_core::update::manifest_url(&config.server_url),
+            Err(e) => return fail(e),
+        },
+    };
     let current = homebeat_core::VERSION;
     match homebeat_core::update::check(&url, current) {
         Ok(homebeat_core::update::Update::None { latest }) => {
@@ -437,12 +454,30 @@ fn install() -> ExitCode {
                 String::from_utf8_lossy(&o.stdout))),
             Err(e) => return fail(format!("schtasks would not run: {e}")),
         }
-        let _ = std::process::Command::new("schtasks").args(["/Run", "/TN",
-            homebeat_core::service::TASK_NAME]).output();
+        if let Err(e) = set_task_power_settings(homebeat_core::service::TASK_NAME) {
+            return fail(e);
+        }
+        match std::process::Command::new("schtasks").args(["/Run", "/TN", homebeat_core::service::TASK_NAME]).output() {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => return fail(format!("could not start the homebeat task: {}", String::from_utf8_lossy(&o.stderr))),
+            Err(e) => return fail(format!("could not start the homebeat task: {e}")),
+        }
         println!("installed");
         println!("the agent starts at boot as the homebeat task");
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(windows)]
+fn set_task_power_settings(name: &str) -> Result<(), String> {
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("task-settings.ps1")])
+        .env("HOMEBEAT_TASK_NAME", name).output()
+        .map_err(|e| format!("could not read the homebeat task: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("could not set the homebeat task power settings: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(())
 }
 
 /// stop the service and remove it - but only if it was ever here. identity
@@ -560,6 +595,34 @@ fn pretty_duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn an_existing_task_keeps_running_on_battery_without_a_time_limit() {
+        // no trigger: the test reads the scheduler's stored settings without starting a task.
+        let script = concat!(r#"
+$ErrorActionPreference = 'Stop'
+$name = 'homebeat-settings-test-' + [guid]::NewGuid()
+$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\whoami.exe"
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 72)
+Register-ScheduledTask -TaskName $name -Action $action -Settings $settings | Out-Null
+try {
+    $env:HOMEBEAT_TASK_NAME = $name
+    & {
+"#, include_str!("task-settings.ps1"), r#"
+    }
+    $saved = Get-ScheduledTask -TaskName $name -TaskPath '\'
+    if ($saved.Settings.DisallowStartIfOnBatteries -or $saved.Settings.StopIfGoingOnBatteries) { throw 'battery' }
+    if ([Xml.XmlConvert]::ToTimeSpan($saved.Settings.ExecutionTimeLimit) -ne [timespan]::Zero) { throw 'runtime' }
+    if ($saved.Actions.Execute -ne $action.Execute) { throw 'action changed' }
+} finally {
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false
+}
+"#);
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
 
     #[test]
     fn versions_compare_numerically_not_lexicographically() {

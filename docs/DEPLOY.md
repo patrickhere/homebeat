@@ -37,6 +37,13 @@ trust a header any caller can forge). caddy:
 
 and in the environment: `HOMEBEAT_TRUST_PROXY=1`.
 
+## agent updates
+
+set `HOMEBEAT_RELEASE_DIR` to the directory containing the signed manifest
+and versioned agent binaries. the server serves those files under
+`/api/releases/`. see [releasing homebeat](RELEASE.md) for the layout,
+proxy access and the one-time transition from 0.1.0.
+
 ## day one
 
 1. open http://your-server:8787 (or your domain), log in with the admin
@@ -44,6 +51,13 @@ and in the environment: `HOMEBEAT_TRUST_PROXY=1`.
 2. on each family machine: the install one-liner, then
    `sudo homebeat enroll https://beat.example.com <token>`
 3. the machines appear on the front page within their first check-in
+
+## existing windows tasks
+
+the updated installer allows the agent to start and keep running on
+battery and removes the task's runtime limit. the updated installed daemon
+also repairs an older task when it starts. if the old task is already
+stopped on battery, reconnect power and start the task once after updating.
 
 ## nixos
 

@@ -30,6 +30,7 @@ fn post(server_url: &str, path: &str, headers: &[(&str, &str)], body: Value) -> 
     // ("bad enroll token") beats a bare "http 401"
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(30)))
             .http_status_as_error(false)
             .build());
     let url = format!("{}{path}", server_url.trim_end_matches('/'));
