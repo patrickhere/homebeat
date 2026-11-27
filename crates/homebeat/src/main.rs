@@ -163,6 +163,7 @@ fn daemon() -> ExitCode {
     // clock, so a laptop that sleeps still checks daily. a failed check
     // tries again in an hour.
     let mut next_update_check = 0u64;
+    let mut said_no_gate = false;
     eprintln!("homebeat daemon: checking in to {}", config.server_url);
     loop {
         let body = homebeat_core::collect::checkin_body_with(&mut cache);
@@ -180,7 +181,18 @@ fn daemon() -> ExitCode {
             Err(e) => eprintln!("check-in failed: {e}"),
         }
         let due = unix_now() >= next_update_check;
-        if let Some(gate) = reply.ok().filter(|_| due).and_then(|out| homebeat_core::client::gate_from(&out).ok()) {
+        let gate = match reply.as_ref().ok().filter(|_| due).map(homebeat_core::client::gate_from) {
+            Some(Ok(gate)) => Some(gate),
+            Some(Err(_)) => {
+                if !said_no_gate {
+                    eprintln!("server sent no release gate; updates are off until it does");
+                    said_no_gate = true;
+                }
+                None
+            }
+            None => None,
+        };
+        if let Some(gate) = gate {
             next_update_check = unix_now() + UPDATE_EVERY;
             let url = env::var("HOMEBEAT_MANIFEST_URL")
                 .unwrap_or_else(|_| homebeat_core::update::manifest_url(&config.server_url));
