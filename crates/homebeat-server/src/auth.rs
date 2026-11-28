@@ -236,8 +236,8 @@ mod tests {
     #[test]
     fn reserved_characters_in_urls_do_not_break_the_query() {
         assert_eq!(urlencode("a b&c=d"), "a%20b%26c%3Dd");
-        assert_eq!(urlencode("https://beat.hartforge.dev/callback"),
-                   "https://beat.hartforge.dev/callback");
+        assert_eq!(urlencode("https://beat.example.com/callback"),
+                   "https://beat.example.com/callback");
     }
 
     #[test]
@@ -260,11 +260,11 @@ mod tests {
 
     #[test]
     fn the_claims_come_off_the_id_token_payload() {
-        // {"sub":"8b27","email":"p@hartforge.dev"}, jwt-shaped
+        // {"sub":"8b27","email":"p@example.com"}, jwt-shaped
         let t = format!("e30.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(br#"{"sub":"8b27","email":"p@hartforge.dev"}"#));
+            .encode(br#"{"sub":"8b27","email":"p@example.com"}"#));
         let claims = id_token_claims(&t).unwrap();
-        assert_eq!(claims["email"], "p@hartforge.dev");
+        assert_eq!(claims["email"], "p@example.com");
         assert!(id_token_claims("garbage").is_none());
     }
 }
