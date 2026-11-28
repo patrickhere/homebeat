@@ -63,23 +63,24 @@ needs power and one manual start. the task's log is `daemon.log` in
 ## nixos
 
 `homebeat install` refuses on nixos: the nix store owns /etc/systemd/system,
-and a unit file written by hand would not survive a rebuild anyway. declare
-the service instead:
+and a unit file written by hand would not survive a rebuild anyway. the
+flake in this repo has a module that declares the service instead:
 
 ```nix
-# configuration.nix
-systemd.services.homebeat = {
-  description = "homebeat agent";
-  after = [ "network-online.target" ];
-  wantedBy = [ "multi-user.target" ];
-  serviceConfig = {
-    ExecStart = "/var/lib/homebeat/bin/homebeat daemon";
-    Restart = "on-failure";
-    RestartSec = 60;
-  };
-};
+# flake.nix
+inputs.homebeat.url = "github:patrickhere/homebeat";
+
+# configuration.nix, with homebeat.nixosModules.default in your modules
+services.homebeat.enable = true;
 ```
 
-put the binary under /var/lib/homebeat/bin, enroll by hand once
-(`sudo homebeat enroll ...`), and rebuild. the agent's state lives beside
-the binary.
+rebuild, then enroll by hand once:
+
+```sh
+sudo homebeat enroll https://your-server <token>
+```
+
+the service starts checking in at the next restart (`sudo systemctl restart
+homebeat`). the identity lives in /var/lib/homebeat, outside the store, so
+rebuilds keep it. the flake's build has no release key, so it never
+self-updates: a new version comes with `nix flake update` and a rebuild.

@@ -62,7 +62,11 @@ on a family machine, one line:
 
 that downloads the binary, enrolls the machine, then installs the os
 service. without the two variables it stops after the binary and prints the
-enroll and install commands.
+enroll and install commands. run it again later and it upgrades the machine
+in place, keeping its identity.
+
+on nixos, the flake's module declares the service instead: see the nixos
+section of docs/DEPLOY.md.
 
 `./target/debug/homebeat status` prints the version, where the agent keeps
 its state, and whether its service is installed. updates arrive signed: the
