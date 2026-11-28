@@ -167,6 +167,18 @@ mod tests {
     }
 
     #[test]
+    fn the_docker_build_bakes_the_same_release_key_as_the_release_workflow() {
+        let key_in = |text: &str| text.lines()
+            .find_map(|l| l.split_once("HOMEBEAT_UPDATE_PUBKEY").map(|(_, rest)| rest.trim_start_matches([':', '=', ' ']).trim().to_string()))
+            .unwrap_or_default();
+        let workflow = key_in(include_str!("../../../.github/workflows/release.yml"));
+        let docker = key_in(include_str!("../../../Dockerfile")
+            .lines().filter(|l| l.starts_with("ARG")).collect::<Vec<_>>().join("\n").as_str());
+        assert_eq!(workflow.len(), 64);
+        assert_eq!(docker, workflow, "Dockerfile and release.yml disagree on the release key");
+    }
+
+    #[test]
     fn a_key_file_gives_its_own_public_half() {
         let dir = scratch("pubkey");
         let secret = SigningKey::from_bytes(&[7; 32]);

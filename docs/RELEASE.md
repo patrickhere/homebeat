@@ -25,30 +25,31 @@ it somewhere real (password manager, encrypted drive).
        gh release download v0.2.0 --pattern 'homebeat-*' --dir release
        cargo run -p homebeat-release -- sign 0.2.0 release --key homebeat-release.key
 
+   sign without `--base`: the manifest's links are then relative to
+   wherever it is served, so every server's feed can carry the same signed
+   file. a release signed with one server's address is not mirrored.
+
 4. attach and publish:
 
        gh release upload v0.2.0 release/manifest.json
        gh release edit v0.2.0 --draft=false
 
-5. on the enrollment server, set `HOMEBEAT_RELEASE_DIR` to a dedicated
-   directory for downloadable releases. for docker, mount that directory
-   read-only and set the variable to its path inside the container.
-   copy the four agent binaries into its `v0.2.0/` subdirectory. once all
-   four are in place, copy the signed manifest to a temporary file in
-   the release directory and rename it to `manifest.json`. keep older
-   version directories available to downloads in progress.
+5. the feed. a server with `HOMEBEAT_RELEASE_DIR` set mirrors each
+   published release into that directory: at start and every six hours it
+   reads the newest release's manifest, checks the release key's signature,
+   downloads the four agents and checks each one's sha256, and puts the
+   manifest in last. the directory must be writable by the server, and only
+   release builds of the server carry the key it checks with (the
+   Dockerfile bakes it in). `HOMEBEAT_RELEASE_MIRROR=off` stops the mirror
+   for a feed kept by hand; then copy the four agents into `v0.2.0/` first
+   and rename the manifest into place last. older version directories stay
+   for downloads in progress.
 
 agents fetch `/api/releases/manifest.json` from their enrollment server.
 let that path and the versioned files under `/api/releases/` through the
-reverse proxy without a browser login. only files placed in the feed for
-distribution belong here. keep the signing key on the signing machine.
-
-for existing 0.1.0 agents, sign with an absolute artifact base, for example
-`--base https://beat.example.com/api/releases/v0.2.0`. set
-`HOMEBEAT_MANIFEST_URL=https://beat.example.com/api/releases/manifest.json`
-in the old service environment and restart it, or install the new agent once.
-0.1.0 predates release gates. apply that transition one approved machine at a time.
-new agents can resolve the signer's default version-relative artifact paths.
+reverse proxy without a browser login. a new release reaches each machine
+only up to its channel's gate, so the mirror putting it in the feed is not
+the rollout: raising the gate is.
 
 ## what the manifest is
 

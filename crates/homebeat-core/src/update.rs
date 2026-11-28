@@ -1,4 +1,5 @@
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::Signature;
+pub use ed25519_dalek::VerifyingKey;
 use ed25519_dalek::ed25519::signature::Verifier;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -139,19 +140,7 @@ pub fn check(manifest_url: &str, current: &str) -> Result<Update, String> {
 /// testable core: a manifest text -> a decision. a bad signature, a bad
 /// shape or a missing key all refuse rather than act.
 pub fn verify_manifest(text: &str, key: &VerifyingKey, current: &str) -> Result<Update, String> {
-    let mut data: Value = serde_json::from_str(text)
-        .map_err(|e| format!("manifest is not json: {e}"))?;
-    let sig_hex = data.get("sig").and_then(Value::as_str)
-        .filter(|s| !s.is_empty()).ok_or("manifest has no signature")?
-        .to_string();
-    let sig_bytes = hex_to_bytes(&sig_hex).ok_or("signature is not hex")?;
-    let arr: [u8; 64] = sig_bytes.try_into().map_err(|_| "signature is the wrong length")?;
-    let sig = Signature::from_bytes(&arr);
-    // the signature covers the manifest minus the sig field itself; serde's
-    // alphabetical key order makes the round trip canonical
-    data.as_object_mut().ok_or("manifest is not an object")?.remove("sig");
-    let canonical = data.to_string();
-    key.verify(canonical.as_bytes(), &sig).map_err(|_| "bad signature".to_string())?;
+    let data = verified(text, key)?;
     let version = data.get("version").and_then(Value::as_str)
         .ok_or("manifest has no version")?.to_string();
     if !is_newer(current, &version) {
@@ -168,6 +157,48 @@ pub fn verify_manifest(text: &str, key: &VerifyingKey, current: &str) -> Result<
         sha256: artifact.get("sha256").and_then(Value::as_str)
             .ok_or("artifact has no sha256")?.to_string(),
     })
+}
+
+/// one release as a mirror needs it: every target's artifact, all under
+/// the signature
+pub struct Release {
+    pub version: String,
+    /// (target, url, sha256), in TARGETS order
+    pub artifacts: Vec<(String, String, String)>,
+}
+
+/// a signed manifest that carries every target, or a refusal
+pub fn verify_release(text: &str, key: &VerifyingKey) -> Result<Release, String> {
+    let data = verified(text, key)?;
+    let version = data.get("version").and_then(Value::as_str)
+        .ok_or("manifest has no version")?.to_string();
+    let listed = data.get("artifacts").and_then(Value::as_array).ok_or("manifest has no artifacts")?;
+    let artifacts = TARGETS.iter().map(|target| {
+        let a = listed.iter().find(|x| x.get("target").and_then(Value::as_str) == Some(target))
+            .ok_or(format!("no artifact for {target} in the manifest"))?;
+        let field = |name: &str| a.get(name).and_then(Value::as_str).map(str::to_string)
+            .ok_or(format!("the {target} artifact has no {name}"));
+        Ok((target.to_string(), field("url")?, field("sha256")?))
+    }).collect::<Result<_, String>>()?;
+    Ok(Release { version, artifacts })
+}
+
+/// the manifest's fields once its signature checks out
+fn verified(text: &str, key: &VerifyingKey) -> Result<Value, String> {
+    let mut data: Value = serde_json::from_str(text)
+        .map_err(|e| format!("manifest is not json: {e}"))?;
+    let sig_hex = data.get("sig").and_then(Value::as_str)
+        .filter(|s| !s.is_empty()).ok_or("manifest has no signature")?
+        .to_string();
+    let sig_bytes = hex_to_bytes(&sig_hex).ok_or("signature is not hex")?;
+    let arr: [u8; 64] = sig_bytes.try_into().map_err(|_| "signature is the wrong length")?;
+    let sig = Signature::from_bytes(&arr);
+    // the signature covers the manifest minus the sig field itself; serde's
+    // alphabetical key order makes the round trip canonical
+    data.as_object_mut().ok_or("manifest is not an object")?.remove("sig");
+    let canonical = data.to_string();
+    key.verify(canonical.as_bytes(), &sig).map_err(|_| "bad signature".to_string())?;
+    Ok(data)
 }
 
 /// download the update and verify its hash before anything touches disk
@@ -321,7 +352,7 @@ pub fn delete_on_reboot(path: &std::path::Path) -> std::io::Result<()> {
     if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
-fn http_get(url: &str, seconds: u64, limit: u64) -> Result<Vec<u8>, String> {
+pub fn http_get(url: &str, seconds: u64, limit: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(seconds))).build());

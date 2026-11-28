@@ -1,3 +1,4 @@
+mod mirror;
 mod releases;
 mod api;
 mod auth;
@@ -131,8 +132,13 @@ fn main() {
         .route("/api/update-gate", post(api::update_gate))
         .route("/api/checkin", post(api::checkin))
         .with_state(app.clone());
-    let router = match std::env::var_os("HOMEBEAT_RELEASE_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => router.merge(releases::routes(dir.into())),
+    let release_dir = std::env::var_os("HOMEBEAT_RELEASE_DIR").filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(dir) = &release_dir {
+        start_mirror(dir.clone());
+    }
+    let router = match release_dir {
+        Some(dir) => router.merge(releases::routes(dir)),
         None => router,
     };
     // the quiet watcher: a machine that vanishes is the one thing the
@@ -161,6 +167,38 @@ fn main() {
             });
             axum::serve(listener, router).await.expect("server");
         });
+}
+
+/// keeps the release directory's feed on the newest published release:
+/// at start, then every six hours. HOMEBEAT_RELEASE_MIRROR=off keeps the
+/// feed by hand, any other value is another place releases are published
+fn start_mirror(dir: std::path::PathBuf) {
+    let source = std::env::var("HOMEBEAT_RELEASE_MIRROR").ok().filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mirror::DEFAULT_SOURCE.to_string());
+    if source == "off" {
+        return;
+    }
+    let Some(key) = homebeat_core::update::pinned_pubkey() else {
+        eprintln!("this server build has no release key, so it does not mirror releases. \
+                   fill {} by hand, or run a release build", dir.display());
+        return;
+    };
+    std::thread::spawn(move || {
+        let mut said = String::new();
+        loop {
+            match mirror::sync(&dir, &source, &key) {
+                Ok(Some(version)) => println!("release {version} is in the update feed"),
+                Ok(None) => {}
+                // the same refusal every six hours says nothing new
+                Err(e) if e == said => {}
+                Err(e) => {
+                    eprintln!("release mirror: {e}");
+                    said = e;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+        }
+    });
 }
 
 /// a machine more than a day silent gets exactly one ping; its next

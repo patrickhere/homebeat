@@ -486,6 +486,7 @@ version = "0.2.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "ed25519-dalek",
  "homebeat-core",
  "rand",
  "rusqlite",

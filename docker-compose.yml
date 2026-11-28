@@ -7,6 +7,9 @@ services:
     environment:
       - HOMEBEAT_ADMIN_PASSWORD=${HOMEBEAT_ADMIN_PASSWORD:?set this in .env or the shell}
       - HOMEBEAT_LISTEN=0.0.0.0:8787
+      # the update feed: the server mirrors each signed release here, and
+      # your machines update from it. HOMEBEAT_RELEASE_MIRROR=off to stop
+      - HOMEBEAT_RELEASE_DIR=/data/releases
       # behind a reverse proxy that sets x-forwarded-for:
       # - HOMEBEAT_TRUST_PROXY=1
       # optional: state-change pings to your ntfy
