@@ -405,12 +405,15 @@ fn install() -> ExitCode {
     // never the old one rewritten. macos kills a signed binary changed in
     // place, a running agent's binary can't be written (text file busy),
     // and the new file takes its folder's selinux label. the mode is set
-    // here too: a download that lost its exec bit still installs runnable
+    // here too: a download that lost its exec bit still installs runnable.
+    // and it is root's: macos clones a copy with the source's owner, so a
+    // download would stay its user's to swap for anything, run as root
     #[cfg(unix)]
-    let copied = if same { Ok(()) } else {
+    let copied = if same { std::os::unix::fs::chown(bin, Some(0), Some(0)) } else {
         use std::os::unix::fs::PermissionsExt;
         let staged = format!("{bin}.new");
         let result = std::fs::copy(&exe, &staged)
+            .and_then(|_| std::os::unix::fs::chown(&staged, Some(0), Some(0)))
             .and_then(|_| std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)))
             .and_then(|_| std::fs::rename(&staged, bin));
         if result.is_err() {
