@@ -4,81 +4,75 @@ a small self-hosted agent that looks after a family's computers. the machines
 run the agent, you run the server, and you hear about a full disk or a dead
 backup before anyone calls you.
 
-very early days. what exists today:
+## what it does
 
-- one cargo workspace: the `homebeat` binary, the `homebeat-core` crate it
-  shares, and `homebeat-server`, a standalone backend so homebeat works
-  without any other software
-- the agent: `homebeat daemon` - the resident loop. cheap facts (os, uptime,
-  account) are collected every check-in; anything expensive (disks,
-  battery, security, updates, backup) keeps its last answer for its own
-  window, so `softwareupdate -l` talks to apple once a day, not every
-  15 minutes. the server tunes the interval. `homebeat install` puts a
-  launchd daemon (mac), systemd service (linux) or scheduled task
-  (windows) behind sudo/admin, and `uninstall` takes it back out
-- all three platforms collect for real: system_profiler on mac, /sys and
-  `who` on linux, powershell on windows (the same reads the one-shot
-  checkup scripts proved out). identity and config as root-only 0600
-  files in the state dir
-- the server: token-gated enroll, device-auth check-ins, traffic-light
-  flags computed server-side, an admin page for devices and enroll tokens
-  where each computer can be sorted into a named group (family, friends,
-  servers) and ungrouped machines list first, enroll tokens whose
-  machine budget the admin sets at mint time, a daily new-device limit
-  the admin sets and lifts on the tokens page, sqlite storage. run it
-  with `HOMEBEAT_LISTEN`, `HOMEBEAT_DB`, `HOMEBEAT_ADMIN_PASSWORD`,
-  optional `HOMEBEAT_NTFY` for state-change pings. notification channels
-  (ntfy, gotify, pushover, telegram, discord, plain webhook) are set on the
-  dashboard's notifications page, with a test button per channel. for
-  single sign-on set `HOMEBEAT_OIDC_ISSUER`, `HOMEBEAT_OIDC_CLIENT_ID`,
-  `HOMEBEAT_OIDC_CLIENT_SECRET` and `HOMEBEAT_BASE_URL` together: the
-  panel then takes an oidc login (any provider) while the basic password
-  keeps working, so scripts and lockouts are both covered.
-  set `HOMEBEAT_OIDC_ALLOWED` to the verified email addresses that may
-  sign in, separated by commas. an empty list disables single sign-on.
-- `schema/agent-v1.json`: the check-in contract both the agent and any
-  server implementation speak
-- a per-platform state dir (mac: `/Library/Application Support/homebeat`,
-  linux: `/var/lib/homebeat`, windows: `C:\ProgramData\homebeat`) with a
-  `HOMEBEAT_STATE_DIR` override for dev and tests
-- ci that builds and tests every target: musl for any-distro linux, both mac
-  arches, windows
+- each machine checks in every 15 minutes: os, disks, battery, backups,
+  pending updates, security (firewall, disk encryption), hardware, apps,
+  startup items, network, printers
+- the server turns that into a traffic light per machine -> a dashboard of
+  who needs a look, a device page with the full report and its history
+- a machine that goes quiet for a day pings you once (ntfy, gotify,
+  pushover, telegram, discord or a plain webhook)
+- agents update themselves from signed releases, and only up to the version
+  you allow per channel, so one canary machine can go first
+- mac, linux (any distro, one static binary) and windows
 
-planned next: the server's deploy story (docker-compose, docs), the
-stranger-ready readme polish, then the public flip.
+## run it
 
-## try it
+the server, on any box with a port and docker:
 
-on the server (any box that can hold a port):
+```sh
+git clone https://github.com/patrickhere/homebeat && cd homebeat
+HOMEBEAT_ADMIN_PASSWORD=pick-one docker compose up -d
+```
 
-    cargo build
-    HOMEBEAT_ADMIN_PASSWORD=pw ./target/debug/homebeat-server &
-    curl -u :pw -X POST localhost:8787/tokens         # mint an enroll token
+open `http://your-server:8787`, sign in with that password, and mint an
+enroll token on the tokens page. then on each mac or linux machine:
 
-on a family machine, one line:
+```sh
+curl -fsSL https://raw.githubusercontent.com/patrickhere/homebeat/main/install.sh \
+  | sudo HOMEBEAT_SERVER=http://your-server:8787 HOMEBEAT_TOKEN=<token> sh
+```
 
-    curl -fsSL <this repo>/install.sh | sudo HOMEBEAT_SERVER=http://your-server HOMEBEAT_TOKEN=<token> sh
-    sudo homebeat check                              # or just wait for the daemon
+that downloads the agent for the machine, enrolls it and starts the service.
+run the same line again later and it upgrades in place, same identity. on
+windows, download `homebeat-x86_64-pc-windows-msvc.exe` from the releases
+page and run, from powershell opened as administrator:
 
-that downloads the binary, enrolls the machine, then installs the os
-service. without the two variables it stops after the binary and prints the
-enroll and install commands. run it again later and it upgrades the machine
-in place, keeping its identity.
+```
+.\homebeat-x86_64-pc-windows-msvc.exe enroll http://your-server:8787 <token>
+.\homebeat-x86_64-pc-windows-msvc.exe install
+```
 
-on nixos, the flake's module declares the service instead: see the nixos
-section of docs/DEPLOY.md.
+`homebeat status` says what the agent knows about itself, and
+`homebeat uninstall` takes the service back out. nixos gets a flake module
+instead of `install`, see docs/DEPLOY.md.
 
-`./target/debug/homebeat status` prints the version, where the agent keeps
-its state, and whether its service is installed. updates arrive signed: the
-agent checks the release manifest daily and swaps itself in place.
+## how it works
 
-## the design
+```
+family machine                          your server
+homebeat daemon ----- check-in ------> homebeat-server -> sqlite
+  (dials out, nothing listens)    <---- interval, release gate
+  daily: signed manifest <------------- /api/releases/ (mirrored from github)
+```
 
-one static binary per machine, no runtime or dependencies to install. the
-agent dials out to the server on a timer - nothing listens on the family
-machines. state (device id, sqlite store) lives root-owned in the platform's
-state dir. updates are ed25519-signed; the os's own timer applies them
-(launchd on mac, systemd on linux, task scheduler on windows).
+- one binary per machine, no runtime. identity and state are root-only
+  files in `/Library/Application Support/homebeat`, `/var/lib/homebeat` or
+  `C:\ProgramData\homebeat`
+- slow reads keep their last answer for their own window: apps once a day,
+  disks every 6 hours. the os fields go every check-in
+- releases carry an ed25519-signed manifest. the server mirrors each one
+  into its own feed after checking the signature and every file's sha256,
+  and an agent only installs what the release key signed
+- the admin panel takes the password, or single sign-on with any oidc
+  provider: set `HOMEBEAT_OIDC_ISSUER`, `HOMEBEAT_OIDC_CLIENT_ID`,
+  `HOMEBEAT_OIDC_CLIENT_SECRET`, `HOMEBEAT_BASE_URL`, and
+  `HOMEBEAT_OIDC_ALLOWED` to the email addresses that may sign in
+- the check-in contract is `schema/agent-v1.json`
+
+docs/DEPLOY.md covers each platform's service and the reverse proxy,
+docs/RELEASE.md how a release is built and signed.
 
 ## why this exists
 
