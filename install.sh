@@ -40,11 +40,30 @@ case "$os:$arch" in
 esac
 
 tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
+manifest=$(mktemp)
+trap 'rm -f "$tmp" "$manifest"' EXIT
 
 echo "downloading homebeat for $target..."
 if ! curl -fsSL "$RELEASE/homebeat-$target" -o "$tmp"; then
     echo "could not download $RELEASE/homebeat-$target" >&2
+    exit 1
+fi
+
+# the release's signed manifest lists every agent's sha256. a shell can't
+# check the signature, the agent does that for every update after this,
+# but a cut-off or swapped download stops here
+if ! curl -fsSL "$RELEASE/manifest.json" -o "$manifest"; then
+    echo "could not download $RELEASE/manifest.json to check the download" >&2
+    exit 1
+fi
+want=$(grep -o "\"sha256\":\"[0-9a-f]\{64\}\",\"target\":\"$target\"" "$manifest" | cut -d'"' -f4)
+if command -v sha256sum >/dev/null; then
+    have=$(sha256sum "$tmp" | cut -d' ' -f1)
+else
+    have=$(shasum -a 256 "$tmp" | cut -d' ' -f1)
+fi
+if [ -z "$want" ] || [ "$have" != "$want" ]; then
+    echo "the download does not match the release's manifest (sha256 $have), so nothing was installed. try again in a minute" >&2
     exit 1
 fi
 
