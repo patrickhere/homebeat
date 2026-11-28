@@ -171,7 +171,12 @@ fn daemon() -> ExitCode {
     // check after the first successful check-in, then once a day by the wall
     // clock, so a laptop that sleeps still checks daily. a failed check
     // tries again in an hour.
-    let mut next_update_check = 0u64;
+    // a build without the release key (a dev build, a nix package) can
+    // never verify an update: say so once instead of failing every hour
+    let mut next_update_check = if homebeat_core::update::pinned_pubkey().is_some() { 0 } else {
+        eprintln!("{}", homebeat_core::update::NO_RELEASE_KEY);
+        u64::MAX
+    };
     let mut said_no_gate = false;
     eprintln!("homebeat daemon: checking in to {}", config.server_url);
     loop {
@@ -541,6 +546,11 @@ fn install() -> ExitCode {
         }
         println!("installed");
         println!("the agent starts at boot as the homebeat task");
+    }
+    // two copies floating around means the next person runs the stale one
+    if !same {
+        println!("the agent now runs from {bin}. {} was only the installer and can be deleted",
+                 exe.display());
     }
     ExitCode::SUCCESS
 }
