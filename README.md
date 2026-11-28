@@ -41,7 +41,9 @@ curl -fsSL https://get.homebeat.dev \
 ```
 
 that downloads the agent for the machine, enrolls it and starts the service.
-run the same line again later and it upgrades in place, same identity. on
+run the same line again later and it upgrades in place, same identity. on a
+mac, `brew install patrickhere/homebeat/homebeat` gives you the same
+installer as `homebeat-setup`. on
 windows, download `homebeat-x86_64-pc-windows-msvc.exe` from the releases
 page and run, from powershell opened as administrator:
 
