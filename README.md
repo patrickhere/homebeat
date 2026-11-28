@@ -30,7 +30,7 @@ open `http://your-server:8787`, sign in with that password, and mint an
 enroll token on the tokens page. then on each mac or linux machine:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/patrickhere/homebeat/main/install.sh \
+curl -fsSL https://get.homebeat.dev \
   | sudo HOMEBEAT_SERVER=http://your-server:8787 HOMEBEAT_TOKEN=<token> sh
 ```
 

@@ -1,13 +1,13 @@
 #!/bin/sh
 # homebeat's one-line installer for mac and linux.
 #
-#   curl -fsSL <repo>/install.sh | sudo sh
+#   curl -fsSL https://get.homebeat.dev | sudo sh
 #
 # downloads the latest release binary for this machine and puts it in
 # /usr/local/bin. with a server and an enroll token it also enrolls the
 # machine and registers the os service, in that order:
 #
-#   curl -fsSL <repo>/install.sh | sudo HOMEBEAT_SERVER=https://your-server HOMEBEAT_TOKEN=<token> sh
+#   curl -fsSL https://get.homebeat.dev | sudo HOMEBEAT_SERVER=https://your-server HOMEBEAT_TOKEN=<token> sh
 #
 # without them it prints the two commands to run next. on a machine that
 # is already enrolled, a rerun upgrades it: same identity, new binary,
@@ -23,7 +23,7 @@ BIN_DIR="${HOMEBEAT_BIN_DIR:-/usr/local/bin}"
 SKIP_SERVICE="${HOMEBEAT_SKIP_SERVICE:-0}"
 
 if [ "$SKIP_SERVICE" != "1" ] && [ "$(id -u)" != 0 ]; then
-    echo "install needs root. run it with sudo: curl -fsSL <repo>/install.sh | sudo sh" >&2
+    echo "install needs root. run it with sudo: curl -fsSL https://get.homebeat.dev | sudo sh" >&2
     exit 1
 fi
 
