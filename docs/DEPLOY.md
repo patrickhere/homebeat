@@ -5,13 +5,14 @@ holds one port and one sqlite file, and that file is the whole state.
 
 ## docker (recommended)
 
-    git clone <this repo> && cd homebeat
+    git clone https://github.com/patrickhere/homebeat && cd homebeat
     echo HOMEBEAT_ADMIN_PASSWORD=pick-something-long > .env
     docker compose up -d
 
-the server listens on 8787, keeps its db in the `homebeat-data` volume,
-and restarts with the machine. back that volume up and you have backed up
-homebeat.
+needs git and docker with the compose plugin, as root or a user in the
+`docker` group. the server listens on 8787, keeps its db and its update
+feed in the `homebeat-data` volume, and restarts with the machine. back
+that volume up and you have backed up homebeat.
 
 ## one binary
 
@@ -26,7 +27,8 @@ state-change pings to a ntfy server.
 
 ## https in front
 
-agents speak plain https posts; put your usual reverse proxy in front and
+agents send their secret on every check-in, so past your own network put
+your usual reverse proxy with https in front, and
 declare it so the rate limits see real client ips (an undeclared server
 ignores x-forwarded-for on purpose - a directly exposed port must not
 trust a header any caller can forge). caddy:
@@ -39,17 +41,20 @@ and in the environment: `HOMEBEAT_TRUST_PROXY=1`.
 
 ## agent updates
 
-set `HOMEBEAT_RELEASE_DIR` to the directory containing the signed manifest
-and versioned agent binaries. the server serves those files under
-`/api/releases/`. see [releasing homebeat](RELEASE.md) for the layout,
-proxy access and the one-time transition from 0.1.0.
+set `HOMEBEAT_RELEASE_DIR` (compose sets `/data/releases`) and the server
+mirrors each signed release from github into it, at start and every six
+hours, and serves it under `/api/releases/`. machines update from there,
+up to their channel's gate on the tokens page. see
+[releasing homebeat](RELEASE.md) for the checks and for a feed kept by
+hand (`HOMEBEAT_RELEASE_MIRROR=off`).
 
 ## day one
 
-1. open http://your-server:8787 (or your domain), log in with the admin
-   password, mint an enroll token
-2. on each family machine: the install one-liner, then
-   `sudo homebeat enroll https://beat.example.com <token>`
+1. open http://your-server:8787 (or your domain), log in with any
+   username and the admin password, mint an enroll token
+2. on each family machine:
+   `curl -fsSL https://get.homebeat.dev | sudo HOMEBEAT_SERVER=https://beat.example.com HOMEBEAT_TOKEN=<token> sh`
+   (it enrolls and installs in one go)
 3. the machines appear on the front page within their first check-in
 
 ## windows tasks

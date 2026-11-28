@@ -19,15 +19,21 @@ backup before anyone calls you.
 
 ## run it
 
-the server, on any box with a port and docker:
+the server needs git and docker with the compose plugin, run as root or as
+a user in the `docker` group:
 
 ```sh
 git clone https://github.com/patrickhere/homebeat && cd homebeat
-HOMEBEAT_ADMIN_PASSWORD=pick-one docker compose up -d
+echo HOMEBEAT_ADMIN_PASSWORD=pick-one > .env
+docker compose up -d
 ```
 
-open `http://your-server:8787`, sign in with that password, and mint an
-enroll token on the tokens page. then on each mac or linux machine:
+the password lives in `.env`, so later `docker compose logs` and `ps` find
+it too. open `http://your-server:8787` (port 8787 open to your machines),
+sign in with any username and that password, and mint an enroll token on
+the tokens page. each machine sends its secret on every check-in, so
+anything past your own network wants https in front: docs/DEPLOY.md has a
+caddy example. then on each mac or linux machine:
 
 ```sh
 curl -fsSL https://get.homebeat.dev \
