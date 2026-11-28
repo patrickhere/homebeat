@@ -449,14 +449,14 @@ dependencies = [
 
 [[package]]
 name = "homebeat"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "homebeat-core",
 ]
 
 [[package]]
 name = "homebeat-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "homebeat-release"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "homebeat-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
