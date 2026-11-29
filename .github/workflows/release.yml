@@ -17,7 +17,7 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
           - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
@@ -28,11 +28,8 @@ jobs:
       - name: musl tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      # the tests run with the release key baked in, so a bad key fails here.
-      # the intel mac build is not tested: macos-latest is apple silicon,
-      # and under rosetta system_profiler isn't answering for an intel mac
-      - if: matrix.target != 'x86_64-apple-darwin'
-        run: cargo test --locked --target ${{ matrix.target }}
+      # the tests run with the release key baked in, so a bad key fails here
+      - run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: stage the binaries
         shell: bash
