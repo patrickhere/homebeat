@@ -37,10 +37,23 @@ fn platform() -> Value {
         "manufacturer": "Apple",
         "model": if model.is_empty() { Value::Null } else { Value::String(model) },
         "serial": str_or_null("serial_number"),
-        "cpu": hw.get("chip_type").or_else(|| hw.get("cpu_type"))
-            .and_then(Value::as_str).map(|s| cut(s.trim(), 160)),
+        "cpu": mac_cpu(hw.get("chip_type").or_else(|| hw.get("cpu_type")).and_then(Value::as_str)),
         "memory_gb": memory,
     })
+}
+
+/// system_profiler names the chip on apple silicon and the processor on an
+/// intel mac, but a virtualized intel mac gets "Unknown". the cpu's own
+/// brand string answers there
+#[cfg(target_os = "macos")]
+fn mac_cpu(profiled: Option<&str>) -> Option<String> {
+    let known = |s: &str| !s.is_empty() && !s.eq_ignore_ascii_case("unknown");
+    profiled.map(str::trim).filter(|s| known(s)).map(str::to_string)
+        .or_else(|| Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]).output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| known(s)))
+        .map(|s| cut(&s, 160))
 }
 
 /// "16 GB" -> 16.0, "8 GB" -> 8.0; anything unparseable is an honest null
