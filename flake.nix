@@ -52,6 +52,9 @@
               wantedBy = [ "multi-user.target" ];
               startLimitIntervalSec = 300;
               startLimitBurst = 5;
+              # before enroll there is nothing to run: the unit is skipped,
+              # not failed, so the rebuild that adds it stays green
+              unitConfig.ConditionPathExists = "/var/lib/homebeat/identity.json";
               # the collectors shell out to these; a unit's PATH is bare
               path = with pkgs; [ coreutils iproute2 systemd smartmontools cups bash ];
               serviceConfig = {
@@ -61,6 +64,12 @@
                 StateDirectory = "homebeat";
                 StateDirectoryMode = "0700";
               };
+            };
+            # enroll writes the identity last, and that write starts the
+            # service. PathChanged, not PathExists: a stop by hand sticks
+            systemd.paths.homebeat = {
+              wantedBy = [ "multi-user.target" ];
+              pathConfig.PathChanged = "/var/lib/homebeat/identity.json";
             };
           };
         };

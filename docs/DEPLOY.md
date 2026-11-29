@@ -85,7 +85,8 @@ rebuild, then enroll by hand once:
 sudo homebeat enroll https://your-server <token>
 ```
 
-the service starts checking in at the next restart (`sudo systemctl restart
-homebeat`). the identity lives in /var/lib/homebeat, outside the store, so
-rebuilds keep it. the flake's build has no release key, so it never
+before enroll the service is skipped, so the rebuild stays green. once enroll
+saves the identity, the service starts and checks in right away. the identity
+lives in /var/lib/homebeat, outside the store, so rebuilds keep it. the
+flake's build has no release key, so it never
 self-updates: a new version comes with `nix flake update` and a rebuild.
