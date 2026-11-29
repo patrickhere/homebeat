@@ -424,9 +424,17 @@ fn install() -> ExitCode {
     #[cfg(windows)]
     let copied = if same { Ok(()) } else { std::fs::copy(&exe, bin).map(|_| ()) };
     if let Err(e) = copied {
-        // a sharing violation on windows: the agent being replaced is running
-        let busy = cfg!(windows) && e.raw_os_error() == Some(32);
-        let hint = if busy { ". the installed agent is running: stop its service first, or use homebeat update" } else { "" };
+        // a sharing violation on windows: the agent being replaced is running,
+        // as a scheduled task there, not a service
+        #[cfg(windows)]
+        let hint = if e.raw_os_error() == Some(32) {
+            format!(". the installed agent is running: end its task first (schtasks /End /TN {}), \
+                     or use homebeat update", homebeat_core::service::TASK_NAME)
+        } else {
+            String::new()
+        };
+        #[cfg(unix)]
+        let hint = "";
         return fail(format!("copying {} to {bin} failed: {e}{hint}", exe.display()));
     }
     #[cfg(windows)]
