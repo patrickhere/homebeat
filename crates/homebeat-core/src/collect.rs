@@ -22,12 +22,16 @@ pub const STARTUP_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const NETWORK_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const PENDING_REBOOT_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const PRINTERS_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// name, version, build and last boot only change with a reboot, and a
+/// reboot restarts the daemon. windows pays a powershell start to read them
+pub const OS_EVERY: Duration = Duration::from_secs(6 * 3600);
 
 /// last-known values per category, reused until their window expires.
 /// lives in the daemon process: a restart collects everything once, which
 /// is exactly what a restarted machine should do anyway.
 #[derive(Default)]
 pub struct Cache {
+    os: Option<(Instant, Value)>,
     disks: Option<(Instant, Value)>,
     battery: Option<(Instant, Value)>,
     security: Option<(Instant, Value)>,
@@ -83,7 +87,17 @@ pub fn checkin_body_with(cache: &mut Cache) -> Value {
     let update_scan = cache.updates.as_ref()
         .is_none_or(|(at, _)| at.elapsed() >= UPDATES_EVERY)
         .then(|| std::thread::spawn(crate::updates::collect));
-    let mut os = os();
+    // a read with no last boot (windows' no-powershell fallback) is tried
+    // again at the next check-in, not kept for the window
+    let mut os = match &cache.os {
+        Some((at, v)) if at.elapsed() < OS_EVERY => v.clone(),
+        _ => {
+            let v = os();
+            cache.os = (!v["last_boot"].is_null()).then(|| (Instant::now(), v.clone()));
+            v
+        }
+    };
+    let uptime = uptime(&os);
     os["pending_reboot"] = slot(&mut cache.pending_reboot, PENDING_REBOOT_EVERY, pending_reboot);
     let mut body = json!({
         "schema": 1,
@@ -91,7 +105,7 @@ pub fn checkin_body_with(cache: &mut Cache) -> Value {
         "agent_version": crate::VERSION,
         "hostname": hostname(),
         "account": crate::account::collect(),
-        "uptime_seconds": uptime(),
+        "uptime_seconds": uptime,
         "os": os,
         "hardware": slot(&mut cache.hardware, HARDWARE_EVERY, crate::hardware::collect),
         "disks": slot(&mut cache.disks, DISKS_EVERY, disks),
@@ -310,16 +324,6 @@ fn os_fallback() -> Value {
 }
 
 #[cfg(target_os = "windows")]
-fn uptime_seconds() -> Option<u64> {
-    // powershell's CIM query answers seconds since boot directly
-    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command",
-        "$b=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; [int]((Get-Date)-$b).TotalSeconds"])
-        .output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    text.parse().ok()
-}
-
-#[cfg(target_os = "windows")]
 fn disks() -> Value {
     let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command",
         "Get-Volume | Where-Object {$_.DriveLetter -and $_.DriveType -eq 'Fixed'} | \
@@ -361,8 +365,17 @@ fn os_name(os: &Value) -> Value {
     if joined.is_empty() { Value::Null } else { Value::String(joined) }
 }
 
-fn uptime() -> Value {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn uptime(_os: &Value) -> Value {
     uptime_seconds().map(Value::from).unwrap_or(Value::Null)
+}
+
+/// the os block's last boot, already read: no second powershell start
+#[cfg(target_os = "windows")]
+fn uptime(os: &Value) -> Value {
+    os["last_boot"].as_str().and_then(epoch_from_iso)
+        .map(|boot| Value::from(now_epoch().saturating_sub(boot)))
+        .unwrap_or(Value::Null)
 }
 
 #[cfg(target_os = "macos")]
@@ -622,6 +635,23 @@ pub(crate) fn iso_from_epoch(epoch: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
+/// the inverse for the one shape iso_from_epoch writes, days-from-civil
+#[cfg(any(target_os = "windows", test))]
+fn epoch_from_iso(s: &str) -> Option<u64> {
+    let (date, time) = s.strip_suffix('Z')?.split_once('T')?;
+    let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let mut t = time.splitn(3, ':').map(|p| p.parse::<i64>().ok());
+    let (hh, mm, ss) = (t.next()??, t.next()??, t.next()??);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
 pub fn iso_now() -> String {
     iso_from_epoch(now_epoch())
 }
@@ -637,6 +667,15 @@ mod tests {
         assert_eq!(iso_from_epoch(1_795_579_506), "2026-11-25T04:05:06Z");
         // a leap day: 2024-02-29
         assert_eq!(iso_from_epoch(1_709_164_800), "2024-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn iso_dates_read_back() {
+        for epoch in [0, 1_709_164_800, 1_795_579_506, 4_102_444_799] {
+            assert_eq!(epoch_from_iso(&iso_from_epoch(epoch)), Some(epoch));
+        }
+        assert_eq!(epoch_from_iso("2026-11-29 17:20:26"), None);
+        assert_eq!(epoch_from_iso("garbage"), None);
     }
 
     #[test]
