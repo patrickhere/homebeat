@@ -28,15 +28,27 @@ impl Identity {
 }
 
 /// a small root-only file: 0600 on unix (windows relies on the directory acl).
+/// written beside its name and renamed into place, so a reader (the nixos
+/// path unit starts the daemon when identity.json appears) never sees half
+/// of it, and the secret is never readable at a wider mode
 pub fn save_private(dir: &Path, name: &str, bytes: Vec<u8>) -> Result<(), String> {
+    use std::io::Write;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(name);
-    fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
+    let staged = dir.join(format!("{name}.new"));
+    let written = fs::File::create(&staged).and_then(|mut f| {
+        // 0600 before the secret goes in, also over a copy an older run left
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(&bytes)?;
+        f.sync_all()
+    }).and_then(|_| fs::rename(&staged, &path));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&staged);
+        return Err(e.to_string());
     }
     Ok(())
 }
@@ -83,6 +95,7 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         assert_eq!(Identity::load(&dir).unwrap().device_id, "abc123");
+        assert!(!dir.join("identity.json.new").exists());
     }
 
     #[test]
