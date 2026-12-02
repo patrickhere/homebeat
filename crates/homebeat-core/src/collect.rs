@@ -442,7 +442,10 @@ fn pending_reboot() -> Value {
             return Value::Bool(!std::path::Path::new("/usr/lib/modules").join(kernel.trim()).is_dir());
         }
     }
-    if let Ok(o) = Command::new("dnf").args(["needs-restarting", "-r"]).output() {
+    // the answer needs only the installed packages and the boot time. with
+    // the repos on, an expired cache made dnf refresh every repo first:
+    // 15 s and 687M on a fresh fedora 45, against 0.3 s and 56M
+    if let Ok(o) = Command::new("dnf").args(["needs-restarting", "-r", "--disablerepo=*"]).output() {
         return match o.status.code() {
             Some(0) => Value::Bool(false),
             Some(1) => Value::Bool(true),
