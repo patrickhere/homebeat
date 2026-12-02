@@ -167,6 +167,7 @@ pub fn enroll_body() -> Value {
     })
 }
 
+#[cfg(not(windows))]
 fn run(cmd: &str) -> Option<String> {
     Command::new(cmd).output().ok()
         .filter(|o| o.status.success())
@@ -174,6 +175,7 @@ fn run(cmd: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[cfg(not(windows))]
 fn hostname() -> Value {
     // arch and friends ship no `hostname` binary; uname -n is everywhere
     // posix, and /proc is the no-tools floor on linux
@@ -191,6 +193,21 @@ fn hostname() -> Value {
     }
 }
 
+/// the name hostname.exe prints, without starting it
+#[cfg(windows)]
+fn hostname() -> Value {
+    use windows_sys::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW};
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // len is the buffer's size in u16s going in and the name's length coming out
+    let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 || len == 0 {
+        return Value::Null;
+    }
+    Value::String(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+#[cfg(not(windows))]
 fn run_arg(cmd: &str, arg: &str) -> Option<String> {
     Command::new(cmd).arg(arg).output().ok()
         .filter(|o| o.status.success())
