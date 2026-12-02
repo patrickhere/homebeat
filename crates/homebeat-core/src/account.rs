@@ -50,17 +50,20 @@ fn console_user() -> Option<String> {
     }
 }
 
-/// testable: `loginctl list-sessions --no-legend` prints
-/// "SESSION UID USER SEAT TTY" per line; a seat means a human at the
-/// machine (seat0 is the physical console). display managers hold the
-/// seat while showing the login screen - they are not the answer.
+/// testable: `loginctl list-sessions --no-legend` prints "SESSION UID
+/// USER SEAT TTY" per line, and newer systemd "SESSION UID USER SEAT
+/// LEADER CLASS TTY IDLE SINCE". a seat means a human at the machine
+/// (seat0 is the physical console). display managers hold the seat while
+/// showing the login screen - they are not the answer. older ones run as
+/// system users (gdm 42), fedora 45's as a dynamic user (gdm-greeter
+/// 60578) whose session class says greeter.
 #[cfg(target_os = "linux")]
 fn seat_user(list: &str) -> Option<String> {
     for line in list.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        // SESSION UID USER SEAT TTY: the seat column must be a real seat
-        if cols.len() >= 4 && cols[3] != "-" && !cols[2].is_empty() && cols[2] != "root"
-            && !matches!(cols[2], "gdm" | "sddm" | "lightdm" | "greetd") {
+        let system_user = cols.get(1).and_then(|uid| uid.parse::<u32>().ok()).is_none_or(|uid| uid < 1000);
+        let greeter = cols.len() >= 6 && cols[5].starts_with("greeter");
+        if cols.len() >= 4 && cols[3] != "-" && !system_user && !greeter {
             return Some(cols[2].to_string());
         }
     }
@@ -324,6 +327,15 @@ mod linux_tests {
         // gdm's own greeter session holds the seat but is not a person
         let list = "1 42 gdm seat0 -\n";
         assert_eq!(seat_user(list), None);
+        // fedora 45's greeter is a dynamic user, read off hb-fedora45 at its login screen
+        let f45 = " 1 60578 gdm-greeter -     1032 manager-early -    no -\n\
+                    4  1000 tester      -     1816 user          -    no -\n\
+                   c1 60578 gdm-greeter seat0 1006 greeter       tty1 no -\n";
+        assert_eq!(seat_user(f45), None);
+        assert_eq!(seat_user("c1 0 root seat0 1006 user tty1 no -"), None);
+        // a systemd-homed user (60001-60513) or a directory user with a big uid is a person
+        assert_eq!(seat_user("3 60001 homed seat0 2001 user tty2 no -"), Some("homed".into()));
+        assert_eq!(seat_user("3 1234567 ldapuser seat0 2001 user tty2 no -"), Some("ldapuser".into()));
         // no seat column at all: ssh-only box
         assert_eq!(seat_user("3 1000 tester - ssh"), None);
     }
