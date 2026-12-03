@@ -1,5 +1,7 @@
 # homebeat
 
+[![installs](https://get.homebeat.dev/badge)](https://get.homebeat.dev/stats)
+
 a small self-hosted agent that looks after a family's computers. the machines
 run the agent, you run the server, and you hear about a full disk or a dead
 backup before anyone calls you.
