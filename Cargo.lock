@@ -452,6 +452,7 @@ name = "homebeat"
 version = "0.2.5"
 dependencies = [
  "homebeat-core",
+ "libc",
 ]
 
 [[package]]

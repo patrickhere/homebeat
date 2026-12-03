@@ -18,6 +18,15 @@ commands:
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    // rust ignores sigpipe, so `homebeat status | grep -q` panicked once
+    // grep had its line and closed the pipe. the commands a person runs end
+    // quietly instead, like any other unix tool. the daemon keeps rust's
+    // default: its stdout is a log, not something that closes early
+    #[cfg(unix)]
+    if args.first().map(String::as_str) != Some("daemon") {
+        // SAFETY: nothing else runs yet, and SIG_DFL is a valid handler
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     match args.first().map(String::as_str) {
         None | Some("help") | Some("-h") => {
             println!("{USAGE}");

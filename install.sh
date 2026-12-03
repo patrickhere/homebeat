@@ -74,8 +74,9 @@ install -m 755 "$tmp" "$BIN_DIR/homebeat"
 
 echo "binary installed at $BIN_DIR/homebeat"
 
-# install refuses a machine that isn't enrolled, so enroll comes first
-if [ "$SKIP_SERVICE" != "1" ] && "$BIN_DIR/homebeat" status | grep -q '^enrolled as'; then
+# install refuses a machine that isn't enrolled, so enroll comes first.
+# grep reads to the end, not -q: an early close made 0.2.5's status panic
+if [ "$SKIP_SERVICE" != "1" ] && "$BIN_DIR/homebeat" status | grep '^enrolled as' >/dev/null; then
     # a rerun is an upgrade: enrolling again would make this a new device
     # and leave the old one looking offline
     if [ -n "${HOMEBEAT_SERVER:-}${HOMEBEAT_TOKEN:-}" ]; then
