@@ -711,17 +711,22 @@ fn status() -> ExitCode {
             println!("state dir: {}", dir.display());
             // identity is a 0600 root file: unreadable is not the same as
             // missing, and "not enrolled" would be a lie
-            match homebeat_core::identity::Identity::load(&dir) {
+            use homebeat_core::identity::{Config, Identity, NO_ACCESS};
+            match Identity::load(&dir) {
                 Ok(id) => {
                     print!("enrolled as {}", id.device_id);
-                    if let Ok(c) = homebeat_core::identity::Config::load(&dir) {
+                    if let Ok(c) = Config::load(&dir) {
                         println!(", checking in to {}", c.server_url);
                     } else {
                         println!();
                     }
                 }
-                Err(e) if e != "not enrolled yet" => println!("enrolled: unknown ({e})"),
-                Err(_) => println!("not enrolled"),
+                Err(e) if e == "not enrolled yet" => println!("not enrolled"),
+                Err(e) if e == NO_ACCESS => match Identity::exists(&dir) {
+                    Some(true) => println!("enrolled. {} shows the device id and server", status_as_admin()),
+                    _ => println!("enrolled: can't tell without admin rights. run {}", status_as_admin()),
+                },
+                Err(e) => println!("enrolled: unknown ({e})"),
             }
         }
         Err(e) => println!("state dir: unknown ({e})"),
@@ -755,6 +760,16 @@ fn install_step() -> &'static str {
 #[cfg(windows)]
 fn install_step() -> &'static str {
     "homebeat install from an elevated shell"
+}
+
+#[cfg(not(windows))]
+fn status_as_admin() -> &'static str {
+    "sudo homebeat status"
+}
+
+#[cfg(windows)]
+fn status_as_admin() -> &'static str {
+    "homebeat status from an elevated shell"
 }
 
 /// 900 -> "15 min", 5400 -> "1 h 30 min", 45 -> "45 s": what a person

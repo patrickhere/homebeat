@@ -19,12 +19,30 @@ impl Identity {
     }
 
     pub fn load(dir: &Path) -> Result<Identity, String> {
-        let raw = fs::read(dir.join(FILE)).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => "not enrolled yet".to_string(),
-            _ => e.to_string(),
-        })?;
+        let raw = read_state(dir, FILE, "not enrolled yet")?;
         serde_json::from_slice(&raw).map_err(|e| e.to_string())
     }
+
+    /// whether this machine has an identity file, for someone who may not
+    /// be allowed to read it. None when even that can't be seen
+    pub fn exists(dir: &Path) -> Option<bool> {
+        dir.join(FILE).try_exists().ok()
+    }
+}
+
+/// what a state file read says when the caller isn't root: the files are
+/// root-only on purpose, so this is a hint, not a fault
+#[cfg(not(windows))]
+pub const NO_ACCESS: &str = "only root can read homebeat's state. run it with sudo";
+#[cfg(windows)]
+pub const NO_ACCESS: &str = "only an administrator can read homebeat's state. run it from an elevated shell";
+
+fn read_state(dir: &Path, name: &str, missing: &str) -> Result<Vec<u8>, String> {
+    fs::read(dir.join(name)).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => missing.to_string(),
+        io::ErrorKind::PermissionDenied => NO_ACCESS.to_string(),
+        _ => e.to_string(),
+    })
 }
 
 /// a small root-only file: 0600 on unix (windows relies on the directory acl).
@@ -72,8 +90,7 @@ impl Config {
     }
 
     pub fn load(dir: &Path) -> Result<Config, String> {
-        let raw = fs::read(dir.join(CONFIG_FILE))
-            .map_err(|_| "no config: run enroll first".to_string())?;
+        let raw = read_state(dir, CONFIG_FILE, "no config: run enroll first")?;
         serde_json::from_slice(&raw).map_err(|e| e.to_string())
     }
 }
@@ -103,5 +120,25 @@ mod tests {
         let dir = std::env::temp_dir().join("hb-nothing-here");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(Identity::load(&dir).unwrap_err(), "not enrolled yet");
+        assert_eq!(Identity::exists(&dir), Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_state_says_to_use_sudo() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hb-root-only-{}", std::process::id()));
+        Identity { device_id: "abc123".into(), device_secret: "s3cret".into() }.save(&dir).unwrap();
+        Config { server_url: "https://example.test".into(), enrolled_at: None }.save(&dir).unwrap();
+        for f in [FILE, CONFIG_FILE] {
+            std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        // root reads a 0000 file anyway, so this only checks as a normal user
+        let as_root = std::fs::read(dir.join(FILE)).is_ok();
+        let seen = (Identity::load(&dir).err(), Config::load(&dir).err(), Identity::exists(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        if !as_root {
+            assert_eq!(seen, (Some(NO_ACCESS.into()), Some(NO_ACCESS.into()), Some(true)));
+        }
     }
 }
